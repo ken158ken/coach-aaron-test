@@ -12,7 +12,7 @@
  * 前提:dev 對照環境已起(bash dev/scripts/up.sh)。報表:dev/out/contract-latest.{md,json,html}。
  * 結束碼:有任何 FAIL → 1。
  */
-import { readdirSync, writeFileSync, mkdirSync } from "node:fs";
+import { readdirSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
@@ -23,6 +23,7 @@ import { sides } from "./lib/dbstate.js";
 import { newCtx, normalize, sortUnordered, dropIgnored, deepDiff, setFreshSince, compareRowSets, canonicalSort, type Diff } from "./lib/compare.js";
 import { tokenFor, type CaseFile, type ContractCase } from "./lib/define.js";
 import { listEndpoints, matchEndpoint } from "./lib/endpoints.js";
+import { MEDIA_ROOTS, OLD_MEDIA_BASE, NEW_MEDIA_BASE, resetMediaRoot, snapshotMedia, mediaFingerprint, pairNewFiles, compareMedia, substituteMedia, seedSet } from "./lib/media.js";
 
 const argv = process.argv.slice(2);
 const arg = (k: string) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : undefined; };
@@ -34,6 +35,12 @@ const PORT_BASE = Number(devEnv().CONTRACT_PORT_BASE || 55432);
  * 用來證明比對沒有被放鬆(該案例必須變成 ✗)。只在對照環境;正常跑不要帶。
  */
 const TAMPER_CAND = arg("--tamper-cand");
+/**
+ * --tamper-media touch|flip:框架自我測試(W6)。每個寫入案例在請求後、比對前,對 **NEW 的檔案樹**動手腳:
+ *   touch = 多放一個檔(public/course-images/tamper/x.webp);flip = 把 NEW 最後一個(依路徑)新產生的檔內容改掉一個位元組。
+ * 用來證明檔案系統比對沒有被放鬆(會動到檔案的案例必須變 ✗)。
+ */
+const TAMPER_MEDIA = arg("--tamper-media");
 const PORTS = { oldApp: PORT_BASE + 9, newApp: PORT_BASE + 10, oldGw: PORT_BASE + 19, newGw: PORT_BASE + 20 };
 
 interface Resp { status: number; headers: Record<string, string>; body: unknown; raw: string; bytes: number }
@@ -89,6 +96,25 @@ function buildMultipart(m: NonNullable<ContractCase["multipart"]>): FormData {
   return fd;
 }
 
+function tamperMedia(mode: string, seeds: Set<string>): void {
+  if (mode === "touch") {
+    mkdirSync(join(MEDIA_ROOTS.new, "public", "course-images", "tamper"), { recursive: true });
+    writeFileSync(join(MEDIA_ROOTS.new, "public", "course-images", "tamper", "x.webp"), "tamper");
+    return;
+  }
+  if (mode === "flip") {
+    const fresh = snapshotMedia(MEDIA_ROOTS.new).files.filter((f) => !seeds.has(`${f.path}\u0000${f.sha256}`));
+    const f = fresh[fresh.length - 1];
+    if (!f) return;
+    const p = join(MEDIA_ROOTS.new, ...f.path.split("/"));
+    const buf = readFileSync(p);
+    buf[buf.length - 1] ^= 0xff;
+    writeFileSync(p, buf);
+    return;
+  }
+  throw new Error(`--tamper-media 只接受 touch / flip:${mode}`);
+}
+
 function changed(before: Record<string, string>, after: Record<string, string>): string[] {
   return Object.keys(after).filter((t) => before[t] !== after[t]).sort();
 }
@@ -128,7 +154,11 @@ async function main() {
 
   const baseRef = ensureBaseline();
   const db = sides();
-  const gwOld = new Gateway("old", env.PGRST_URL, PORTS.oldGw);
+  // 檔案儲存(W6):兩邊各一棵拋棄式檔案樹,從同一份種子還原(lib/media.ts)
+  resetMediaRoot(MEDIA_ROOTS.old); resetMediaRoot(MEDIA_ROOTS.new);
+  const seedSnap = snapshotMedia(MEDIA_ROOTS.old);
+  const seedFp = mediaFingerprint(seedSnap), seeds = seedSet(seedSnap.files);
+  const gwOld = new Gateway("old", env.PGRST_URL, PORTS.oldGw, MEDIA_ROOTS.old);
   const gwNew = new Gateway("new", `http://127.0.0.1:${env.PGRST_CAND_PORT || "55435"}`, PORTS.newGw);
   await gwOld.start(); await gwNew.start();
   let apps: AppProc[] = [];
@@ -138,8 +168,14 @@ async function main() {
   try {
     await Promise.all([db.oracle.reset(), db.cand.reset()]);
     const [fpO, fpC] = await Promise.all([db.oracle.fingerprint(), db.cand.fingerprint()]);
-    const startDiff = changed(fpO, fpC);
-    if (startDiff.length) throw new Error(`oracle 與 cand 起始資料不同(${startDiff.join(", ")})——重跑 dev/scripts/up.sh`);
+    // cand 的自家檔案網址在 build-db 時已改寫成新網址(切換日步驟)→ 指紋不同的表再以「各自前綴正規化」逐列比,仍要完全相同
+    const startDiff: string[] = [];
+    for (const t of changed(fpO, fpC)) {
+      const [dO, dN] = await Promise.all([db.oracle.dump(t), db.cand.dump(t)]);
+      const d = compareRowSets(dO, dN, newCtx(Date.now(), new Set(), [OLD_MEDIA_BASE]), newCtx(Date.now(), new Set(), [NEW_MEDIA_BASE]), t);
+      if (d.length) startDiff.push(`${t}: ${JSON.stringify(d[0]).slice(0, 200)}`);
+    }
+    if (startDiff.length) throw new Error(`oracle 與 cand 起始資料不同(${startDiff.join("; ")})——重跑 dev/scripts/up.sh`);
     db.oracle.baseline = fpO; db.cand.baseline = fpC;
     const knownUuids = await db.oracle.uuidsInFixtures();
 
@@ -149,15 +185,27 @@ async function main() {
     if (TAMPER_CAND) console.log(`⚠ 自我測試模式:每個寫入案例後對 cand 執行 ${TAMPER_CAND}\n`);
 
     let dirty = false;
+    let mediaDirty = false;
     for (let i = 0; i < selected.length; i++) {
       const { file, c } = selected[i];
       if (dirty || c.write) { await Promise.all([db.oracle.reset(), db.cand.reset()]); dirty = false; }
+      if (mediaDirty) { resetMediaRoot(MEDIA_ROOTS.old); resetMediaRoot(MEDIA_ROOTS.new); mediaDirty = false; }
       gwOld.takeEffects(); gwNew.takeEffects();
       const token = tokenFor(c.as ?? "guest", env.APP_JWT_SECRET);
       const ip = `10.77.${(i >> 8) & 255}.${i & 255}`;
-      const [ro, rn] = await Promise.all([send(oldApp.base, c, token, ip), send(newApp.base, c, token, ip)]);
+      // @@MEDIA@@ → 各邊的公開網址前綴(lib/media.ts)
+      const sideCase = (side: "old" | "new"): ContractCase =>
+        ({ ...c, path: substituteMedia(c.path, side), body: substituteMedia(c.body, side), multipart: substituteMedia(c.multipart, side) });
+      const [ro, rn] = await Promise.all([send(oldApp.base, sideCase("old"), token, ip), send(newApp.base, sideCase("new"), token, ip)]);
       if (c.write) await new Promise((r) => setTimeout(r, 250)); // 等「回應後才做」的非同步寫入(通知等)
-      const [effO, effN]: SideEffect[][] = [gwOld.takeEffects(), gwNew.takeEffects()];
+      const [effAllO, effAllN]: SideEffect[][] = [gwOld.takeEffects(), gwNew.takeEffects()];
+      // Storage:OLD 的呼叫只是過程,改比兩邊「檔案系統最終狀態」(下面);NEW 不該再碰 Supabase Storage
+      const newStorageCalls = effAllN.filter((e) => e.kind === "storage");
+      const [effO, effN] = [effAllO.filter((e) => e.kind !== "storage"), effAllN.filter((e) => e.kind !== "storage")];
+      if (TAMPER_MEDIA && c.write) tamperMedia(TAMPER_MEDIA, seeds);
+      const [msO, msN] = [snapshotMedia(MEDIA_ROOTS.old), snapshotMedia(MEDIA_ROOTS.new)];
+      const mediaChanged = mediaFingerprint(msO) !== seedFp || mediaFingerprint(msN) !== seedFp;
+      if (mediaChanged) mediaDirty = true;
       if (TAMPER_CAND && c.write) await db.cand.pool.query(TAMPER_CAND); // 框架自我測試:故意弄髒 cand,應該要被抓到
       const [fo, fn] = await Promise.all([db.oracle.fingerprint(), db.cand.fingerprint()]);
       const chO = changed(db.oracle.baseline, fo), chN = changed(db.cand.baseline, fn);
@@ -165,7 +213,8 @@ async function main() {
       // 查詢回傳順序取決於實體列序 → 只在一邊發生時,後面的讀取案例會隨機不同(整合時的 articles 分頁平手、users 列表)。
       if (c.write || chO.length || chN.length) dirty = true;
 
-      const ctxO = newCtx(runStart, knownUuids), ctxN = newCtx(runStart, knownUuids);
+      const ctxO = newCtx(runStart, knownUuids, [OLD_MEDIA_BASE]), ctxN = newCtx(runStart, knownUuids, [NEW_MEDIA_BASE]);
+      pairNewFiles(seeds, msO.files, msN.files, ctxO, ctxN); // 新檔名裡的時間戳先依內容配對編號(compare.ts 規則 7b)
       const unordered = (c.unordered ?? []).map((u) => u.path), ignore = (c.ignore ?? []).map((u) => u.path);
       const prep = (r: Resp, ctx: ReturnType<typeof newCtx>) => dropIgnored(sortUnordered(normalize(r.body, ctx), unordered), ignore);
       const bo = prep(ro, ctxO), bn = prep(rn, ctxN);
@@ -194,6 +243,12 @@ async function main() {
         diffs.push(...compareRowSets(dO, dN, ctxO, ctxN, `資料庫.${t}`, ignoreCols.get(t)));
       }
       for (const [t] of ignoreCols) if (!chO.includes(t) && !chN.includes(t)) warnings.push(`ignoreColumns 指到沒有變動的表 ${t}(多餘,請拿掉)`);
+      // 檔案系統最終狀態(W6):逐檔比路徑(正規化後)、內容 sha256、大小
+      if (mediaChanged) diffs.push(...compareMedia(msO.files, msN.files, ctxO, ctxN));
+      if (msN.staging.length) diffs.push({ path: "檔案系統.暫存檔殘留(NEW .staging)", old: [], new: msN.staging });
+      if (msO.symlinks.length || msN.symlinks.length) diffs.push({ path: "檔案系統.符號連結", old: msO.symlinks, new: msN.symlinks });
+      if (newStorageCalls.length) diffs.push({ path: "NEW 還在呼叫 Supabase Storage", old: [], new: newStorageCalls.map((e) => `${e.method} ${e.path}`) });
+      if (!c.write && mediaChanged) warnings.push("讀取案例卻改了檔案(該標 write: true)");
       if (!c.write && (chO.length || chN.length)) warnings.push(`讀取案例卻改了資料:${[...new Set([...chO, ...chN])].join(", ")}(該標 write: true)`);
       if (c.expectStatus !== undefined && ro.status !== c.expectStatus) warnings.push(`OLD 回 ${ro.status},案例預期 ${c.expectStatus}`);
       if (ro.status >= 500 && rn.status >= 500 && c.expectStatus !== ro.status && !c.knownDiff) warnings.push(`兩邊都 ${ro.status}:案例可能沒打到正常路徑,或是既有 bug`);

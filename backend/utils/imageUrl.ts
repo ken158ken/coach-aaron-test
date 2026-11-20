@@ -4,7 +4,9 @@
  * 全站圖片欄位只接受三種值：
  *   1. 空值（"" / null / undefined）＝ 沒有圖
  *   2. Cloudinary 網址（任何帳號皆可，業主可自由使用自己的 Cloudinary）
- *   3. 本站 Supabase Storage 的 public URL（限自管 bucket）
+ *   3. 本站自管檔案的公開網址（限自管 bucket）：`${PUBLIC_MEDIA_BASE}<bucket>/<路徑>`
+ *      （預設 `${SITE_URL}/media/`，例 `https://aaron-coach.com/media/course-images/12/cover_….webp`；
+ *       過渡期另認 LEGACY_STORAGE_PUBLIC_BASE 列的舊 Supabase 網址，見 storage/mediaStore.ts、docs/檔案儲存.md）
  *   4. 站內相對路徑（`/images/xxx.jpg` 這類打包在前端的靜態圖）
  *
  * 前端對應檔：`frontend/src/lib/imageUrl.ts`（同一份契約，兩邊各留一份）
@@ -69,9 +71,6 @@ export const MANAGED_IMAGE_BUCKETS: readonly ImageBucket[] = Object.freeze([
   IMAGE_BUCKETS.LANDING,
 ]);
 
-/** Supabase public object URL 的固定路徑片段 */
-const STORAGE_PATH_SEGMENT = "/storage/v1/object/public/";
-
 /** Loom oEmbed 自動帶回的縮圖網域（lessons.ts 專用放行，見 isLessonThumbnailUrl） */
 const LOOM_THUMBNAIL_PREFIXES = [
   "https://cdn.loom.com/",
@@ -84,14 +83,37 @@ const LOOM_THUMBNAIL_PREFIXES = [
 // ───────────────────────────────────────────────────────────────
 
 /**
- * Storage public URL 的前綴（`{SUPABASE_URL}/storage/v1/object/public/`）。
+ * 自管檔案公開網址的前綴(結尾一定是 `/`):`PUBLIC_MEDIA_BASE`,沒設時 `${SITE_URL}/media/`。
+ * 兩個都沒設 → ""(什麼都不認;= 舊程式 SUPABASE_URL 沒設時的行為)。
  *
  * 用 function 而非 module 常數是刻意的：本檔可能在 `dotenv.config()` 之前被 import，
- * 提前抓 `process.env.SUPABASE_URL` 會拿到空字串並永久失效。
+ * 提前抓環境變數會拿到空字串並永久失效。
  */
-export function storagePublicBase(): string {
-  const base = (process.env.SUPABASE_URL ?? "").replace(/\/+$/, "");
-  return base ? `${base}${STORAGE_PATH_SEGMENT}` : "";
+export function mediaPublicBase(): string {
+  const explicit = (process.env.PUBLIC_MEDIA_BASE ?? "").trim();
+  if (explicit) return explicit.replace(/\/*$/, "/");
+  const site = (process.env.SITE_URL ?? "").trim().replace(/\/+$/, "");
+  return site ? `${site}/media/` : "";
+}
+
+/**
+ * 過渡期另認的舊 Supabase Storage 公開網址前綴(`LEGACY_STORAGE_PUBLIC_BASE`,逗號分隔;
+ * 例 `https://<ref>.supabase.co/storage/v1/object/public/`)。沒設 = 不認任何舊網址。
+ * 檔案已依同樣的 bucket / 路徑搬到本機,所以舊網址解析出的 { bucket, path } 指的是同一個本機檔
+ * (孤兒掃描把它算成引用 → 只會少刪;finalize 會把舊 temp 網址搬成新網址)。
+ */
+export function legacyStoragePublicBases(): string[] {
+  return (process.env.LEGACY_STORAGE_PUBLIC_BASE ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => s.replace(/\/*$/, "/"));
+}
+
+/** 目前認得的所有自管前綴(新網址在前) */
+function ownBases(): string[] {
+  const main = mediaPublicBase();
+  return [...(main ? [main] : []), ...legacyStoragePublicBases()];
 }
 
 /** 是否為空值（空字串 / null / undefined）— 代表「沒有圖」，一律視為合法 */
@@ -104,7 +126,7 @@ export function isCloudinaryUrl(url: unknown): boolean {
   return typeof url === "string" && url.startsWith(CLOUDINARY_PREFIX);
 }
 
-/** 是否為本站 Supabase Storage（自管 bucket）的 public URL */
+/** 是否為本站自管檔案（自管 bucket）的公開網址（新網址 + 過渡期的舊 Supabase 網址） */
 export function isOwnStorageUrl(url: unknown): boolean {
   return parseStorageUrl(url) !== null;
 }
@@ -181,8 +203,8 @@ export interface ParsedStorageUrl {
 export function parseStorageUrl(url: unknown): ParsedStorageUrl | null {
   if (typeof url !== "string" || !url) return null;
 
-  const base = storagePublicBase();
-  if (!base || !url.startsWith(base)) return null;
+  const base = ownBases().find((b) => url.startsWith(b));
+  if (!base) return null;
 
   const rest = url.slice(base.length).split("?")[0].split("#")[0];
   const slash = rest.indexOf("/");
@@ -211,26 +233,23 @@ export function parseStorageUrl(url: unknown): ParsedStorageUrl | null {
  * @param text HTML 或純文字
  * @returns 去重後的 URL 陣列（保持原始字串，未 decode）
  */
-/** extractStorageUrls 的 RegExp 快取（base 來自環境變數，行程內不會變） */
-let cachedPattern: { base: string; re: RegExp } | null = null;
+/** extractStorageUrls 的 RegExp 快取（前綴來自環境變數，行程內通常不會變） */
+let cachedPattern: { key: string; re: RegExp } | null = null;
 
 export function extractStorageUrls(text: unknown): string[] {
   if (typeof text !== "string" || !text) return [];
 
-  const base = storagePublicBase();
-  if (!base || !text.includes(base)) return [];
+  const bases = ownBases().filter((b) => text.includes(b));
+  if (bases.length === 0) return [];
 
-  // 以 base 為錨點往後吃到「網址不可能出現的字元」為止
-  if (cachedPattern === null || cachedPattern.base !== base) {
-    cachedPattern = {
-      base,
-      re: new RegExp(
-        `${base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[^\\s"'<>\\\\)]+`,
-        "g",
-      ),
-    };
+  // 以前綴為錨點往後吃到「網址不可能出現的字元」為止
+  const key = bases.join("\n");
+  if (cachedPattern === null || cachedPattern.key !== key) {
+    const alt = bases.map((b) => b.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    cachedPattern = { key, re: new RegExp(`(?:${alt})[^\\s"'<>\\\\)]+`, "g") };
   }
   const pattern = cachedPattern.re;
+  pattern.lastIndex = 0;
 
   const found = text.match(pattern) ?? [];
   const unique = new Set<string>();

@@ -19,11 +19,12 @@
  */
 
 import express, { Request, Response, Router } from "express";
-import { db, patchSet, sqlIdent, sqlIdentList, rangeToLimit, isUndefinedTable, type DbError } from "../db/index.js";
+import { db, patchSet, sqlIdent, sqlIdentList, likePattern, isUndefinedTable, type DbError } from "../db/index.js";
 import { logger } from "../utils/logger.js";
 import {
   extractStoragePaths,
   extractStorageUrls,
+  mediaPublicBase,
   parseStorageUrl,
 } from "../utils/imageUrl.js";
 import {
@@ -173,7 +174,14 @@ const SOFT_DELETE_ID_COLUMNS = SOFT_DELETE_TARGETS.map((t) => t.idColumn);
  * 步驟 2 的候選列查詢(原 `.select(id, 圖片欄, 內文欄).lt("deleted_at", cutoff).or(圖片欄.not.is.null, 內文欄.ilike.*…*).limit(n)`)。
  * OR 條件的欄位數依表而異,動態組 WHERE 只能拼字串 → 改成每張表一條字面 SQL(欄位必須與 SOFT_DELETE_TARGETS 一致)。
  * PostgREST ilike 樣式的 `*` = `%`;樣式是程式常數(沒有使用者輸入)。
+ * 內文的「含自家圖片網址」條件:原本只有 `'%/storage/v1/object/public/%'`(Supabase 網址的路徑片段);
+ * 檔案搬到本機後新網址是 `${PUBLIC_MEDIA_BASE}…`(資料庫內容切換日全部改寫成新網址)→ 兩種樣式都比(ILIKE ANY)。
  */
+function ownUrlPatterns(): string[] {
+  const base = mediaPublicBase();
+  return ["%/storage/v1/object/public/%", ...(base ? [likePattern(base)] : [])];
+}
+
 async function selectSoftDeleteCandidates(
   table: string,
   cutoff: string,
@@ -186,9 +194,9 @@ async function selectSoftDeleteCandidates(
            FROM courses
           WHERE deleted_at < $1
             AND (course_thumbnail_url IS NOT NULL OR course_banner_url IS NOT NULL
-                 OR course_content ILIKE '%/storage/v1/object/public/%' OR course_content_en ILIKE '%/storage/v1/object/public/%')
+                 OR course_content ILIKE ANY($3::text[]) OR course_content_en ILIKE ANY($3::text[]))
           LIMIT $2`,
-        [cutoff, limit],
+        [cutoff, limit, ownUrlPatterns()],
       );
     case "lesson_videos":
       return db.many(
@@ -204,9 +212,9 @@ async function selectSoftDeleteCandidates(
            FROM articles
           WHERE deleted_at < $1
             AND (article_thumbnail_url IS NOT NULL OR article_banner_url IS NOT NULL
-                 OR article_content ILIKE '%/storage/v1/object/public/%' OR article_content_en ILIKE '%/storage/v1/object/public/%')
+                 OR article_content ILIKE ANY($3::text[]) OR article_content_en ILIKE ANY($3::text[]))
           LIMIT $2`,
-        [cutoff, limit],
+        [cutoff, limit, ownUrlPatterns()],
       );
     default:
       throw new Error(`軟刪除清理:未定義 ${table} 的候選查詢`);
@@ -355,74 +363,76 @@ async function cleanupSoftDeleted(
   return { rows, files };
 }
 
-/** 引用查詢分頁大小（Supabase PostgREST 預設單次回傳上限就是 1000） */
-const REF_PAGE_SIZE = 1000;
-/** 單表分頁上限（10 頁 = 1 萬列）；讀不完代表引用集合不完整，必須放棄掃描 */
-const REF_MAX_PAGES = 10;
+/**
+ * 單表引用列數上限(= 原本 10 頁 × 1000 列);超過代表引用集合可能不完整,必須放棄掃描。
+ *
+ * 刻意差異 KD-12(修 P-21):原本以 `LIMIT 1000 OFFSET n` 分頁、**沒有 ORDER BY**,每頁是各自獨立的查詢 →
+ * 兩頁之間有寫入(UPDATE 會把列的新版本放到表尾)時,後面的頁會整體位移、漏讀列 → 漏掉的引用 = 圖被當成孤兒刪掉。
+ * 改成**單一查詢**一次讀完(同一個 MVCC 快照,不可能漏列也不會重複),多讀一列判斷是否超過上限。
+ * 列數 ≤ 1000(假資料規模)時讀到的列與原本完全相同;差別只在「超過一頁」與「掃描期間有寫入」的情況。
+ */
+const REF_MAX_ROWS = 10_000;
 
 /**
- * 讀取單一來源表的全部引用（分頁到完）。
- * @returns "ok" 讀完 / "skip" 選用表不存在 / "abort" 讀不完或查詢失敗（集合不完整，禁止刪檔）
+ * 讀取單一來源表的全部引用(單一查詢,見 REF_MAX_ROWS)。
+ * @returns "ok" 讀完 / "skip" 選用表不存在 / "abort" 超過上限或查詢失敗（集合不完整，禁止刪檔）
  */
 async function collectSourceRefs(
   source: (typeof REFERENCE_SOURCES)[number],
   refs: Set<string>,
 ): Promise<"ok" | "skip" | "abort"> {
-  for (let page = 0; page < REF_MAX_PAGES; page++) {
-    let data: Record<string, unknown>[] | null = null;
-    let error: DbError | null = null;
-    try {
-      // 原本沒有 order(PostgREST 也是不排序分頁)→ 照抄
-      const { limit: take, offset: skip } = rangeToLimit(page * REF_PAGE_SIZE, (page + 1) * REF_PAGE_SIZE - 1);
-      data = await db.many(
-        `SELECT ${sqlIdentList(source.columns, REF_COLUMNS)} FROM ${sqlIdent(source.table, REF_TABLES)} LIMIT $1 OFFSET $2`,
-        [take, skip],
-      );
-    } catch (e) {
-      error = e as DbError;
-    }
-
-    if (error) {
-      // optional 來源：表不存在（migration 未跑）視為可略過
-      const missingTable =
-        isUndefinedTable(error) ||
-        error.code === "PGRST205" ||
-        /does not exist|find the table/i.test(error.message ?? "");
-      if (source.optional && missingTable) {
-        logger.info("孤兒掃描：略過不存在的選用來源表", { table: source.table });
-        return "skip";
-      }
-      logger.error("孤兒掃描：引用來源查詢失敗", error, { table: source.table });
-      return "abort";
-    }
-
-    const rows = data ?? [];
-    for (const raw of rows) {
-      const row = raw as unknown as Record<string, unknown>;
-      for (const col of source.columns) {
-        const value = row[col];
-        if (typeof value !== "string" || !value) continue;
-
-        const direct = parseStorageUrl(value);
-        if (direct) refs.add(`${direct.bucket}/${direct.path}`);
-
-        for (const p of extractStoragePaths(value)) {
-          refs.add(`${p.bucket}/${p.path}`);
-        }
-      }
-    }
-
-    // 未滿一頁 = 已讀完
-    if (rows.length < REF_PAGE_SIZE) return "ok";
+  let data: Record<string, unknown>[] | null = null;
+  let error: DbError | null = null;
+  try {
+    // 順序不影響結果(只用來建 Set)→ 不加 ORDER BY
+    data = await db.many(
+      `SELECT ${sqlIdentList(source.columns, REF_COLUMNS)} FROM ${sqlIdent(source.table, REF_TABLES)} LIMIT $1`,
+      [REF_MAX_ROWS + 1],
+    );
+  } catch (e) {
+    error = e as DbError;
   }
 
-  // 讀滿 REF_MAX_PAGES 仍未見底 —— 引用集合可能不完整，寧可放棄本次掃描
-  logger.error(
-    "孤兒掃描：來源表超過分頁上限，引用集合不完整，放棄本次掃描",
-    new Error("reference source truncated"),
-    { table: source.table, maxRows: REF_PAGE_SIZE * REF_MAX_PAGES },
-  );
-  return "abort";
+  if (error) {
+    // optional 來源：表不存在（migration 未跑）視為可略過
+    const missingTable =
+      isUndefinedTable(error) ||
+      error.code === "PGRST205" ||
+      /does not exist|find the table/i.test(error.message ?? "");
+    if (source.optional && missingTable) {
+      logger.info("孤兒掃描：略過不存在的選用來源表", { table: source.table });
+      return "skip";
+    }
+    logger.error("孤兒掃描：引用來源查詢失敗", error, { table: source.table });
+    return "abort";
+  }
+
+  const rows = data ?? [];
+  if (rows.length > REF_MAX_ROWS) {
+    // 超過上限 —— 引用集合可能不完整，寧可放棄本次掃描
+    logger.error(
+      "孤兒掃描：來源表超過列數上限，引用集合不完整，放棄本次掃描",
+      new Error("reference source truncated"),
+      { table: source.table, maxRows: REF_MAX_ROWS },
+    );
+    return "abort";
+  }
+
+  for (const raw of rows) {
+    const row = raw as unknown as Record<string, unknown>;
+    for (const col of source.columns) {
+      const value = row[col];
+      if (typeof value !== "string" || !value) continue;
+
+      const direct = parseStorageUrl(value);
+      if (direct) refs.add(`${direct.bucket}/${direct.path}`);
+
+      for (const p of extractStoragePaths(value)) {
+        refs.add(`${p.bucket}/${p.path}`);
+      }
+    }
+  }
+  return "ok";
 }
 
 /** 建立引用集合：`{bucket}/{path}` 字串 Set；任何來源讀取不完整回傳 null（禁止刪檔） */

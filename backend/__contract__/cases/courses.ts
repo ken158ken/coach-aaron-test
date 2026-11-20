@@ -1,5 +1,6 @@
 /** routes/courses.ts(G3 改寫:21 條查詢;11 個端點) */
 import { defineCases } from "../lib/define.js";
+import { SEED } from "../lib/mediaFixtures.js";
 
 export default defineCases("courses", [
   // ---- 列表(含售價可見性)----
@@ -86,4 +87,11 @@ export default defineCases("courses", [
   { name: "檢查圖片網址 缺 url → 400", as: "admin", method: "POST", path: "/api/courses/check-image-url", body: {}, expectStatus: 400 },
   { name: "檢查圖片網址 非 Cloudinary → 400", as: "admin", method: "POST", path: "/api/courses/check-image-url", body: { url: "https://x.example.test/a.png" }, expectStatus: 400 },
   { name: "檢查圖片網址 Cloudinary(對外被擋)", as: "admin", method: "POST", path: "/api/courses/check-image-url", body: { url: "https://res.cloudinary.com/demo/a.png" } },
+
+  // ── W6:封面 temp → {id}/cover_…、內文 HTML 裡的 temp 圖 → {id}/content_…(finalizeImageUrl / finalizeHtmlImages;copy)──
+  { name: "W6 新增課程 暫存封面 + 內文暫存插圖 → finalize", as: "admin", method: "POST", path: "/api/courses", write: true,
+    body: { course_title: "有圖的課", course_slug: "w6-course", course_thumbnail_url: `@@MEDIA@@${SEED.courseTempCover}`,
+      course_content: `<p>前言</p><img src="@@MEDIA@@${SEED.courseTempContent}"><p>外站 <img src="https://res.cloudinary.com/demo/q.jpg"></p>` } },
+  { name: "W6 更新課程 1 封面換成暫存檔 → finalize", as: "admin", method: "PUT", path: "/api/courses/1", write: true,
+    body: { course_thumbnail_url: `@@MEDIA@@${SEED.courseTempCover}` } },
 ]);

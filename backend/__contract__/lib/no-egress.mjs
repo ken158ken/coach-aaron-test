@@ -6,9 +6,23 @@ import https from "node:https";
 const LOCAL = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const blocked = (host) => { if (process.env.CONTRACT_EGRESS_LOG) console.error(`[no-egress] 擋下對外連線 ${host}`); };
 
+// 主機別名(只給 OLD):CONTRACT_HOST_ALIAS="contractref.supabase.co=127.0.0.1:55651"
+// → 該主機的請求改送 http://127.0.0.1:55651(OLD 的 SUPABASE_URL 用「像雲端的」https://<ref>.supabase.co,
+//   公開網址的形狀與正式環境相同,實際連線仍只到本機假閘道)
+const ALIASES = new Map(
+  (process.env.CONTRACT_HOST_ALIAS || "").split(",").map((s) => s.trim()).filter(Boolean).map((s) => s.split("=")),
+);
+
 const origFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+  const alias = ALIASES.get(url.hostname);
+  if (alias) {
+    const target = new URL(url.href);
+    target.protocol = "http:";
+    target.host = alias;
+    return origFetch(typeof input === "string" || input instanceof URL ? target.href : new Request(target.href, input), init);
+  }
   if (!LOCAL.has(url.hostname)) {
     blocked(url.hostname);
     throw new TypeError("fetch failed", { cause: new Error(`no-egress: ${url.hostname}`) });

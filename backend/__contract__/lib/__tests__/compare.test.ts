@@ -95,3 +95,49 @@ test("副作用無序:順序不同 → 相同;內容不同 → 抓到;ignore 只
   const [c, d] = ctxs();
   assert.ok(deepDiff(prep([e(5, 1), e(3, 2)], c), prep([e(3, 1), e(9, 2)], d)).length > 0);
 });
+
+// ───────────── 規則 7(W6 檔案儲存):自家網址前綴 + 新鮮時間戳 ─────────────
+const OLDB = "https://contractref.supabase.co/storage/v1/object/public/";
+const NEWB = "https://aaron-coach.example.test/media/";
+const mctxs = () => [newCtx(RUN, KNOWN, [OLDB]), newCtx(RUN, KNOWN, [NEWB])] as const;
+const TS1 = String(RUN + 1500), TS2 = String(RUN + 1502); // 本次執行當下的 Date.now()
+
+test("規則 7a:各邊只換自己的前綴 —— NEW 寫出舊網址要抓到", () => {
+  const [a, b] = mctxs();
+  assert.deepEqual(deepDiff(normalize({ u: `${OLDB}course-images/1/a.webp` }, a), normalize({ u: `${NEWB}course-images/1/a.webp` }, b)), []);
+  const [c, d] = mctxs();
+  assert.equal(deepDiff(normalize({ u: `${OLDB}course-images/1/a.webp` }, c), normalize({ u: `${OLDB}course-images/1/a.webp` }, d)).length, 1);
+  const [e, f] = mctxs();
+  assert.equal(deepDiff(normalize({ u: `${OLDB}course-images/1/a.webp` }, e), normalize({ u: `${NEWB}course-images/1/b.webp` }, f)).length, 1, "路徑不同照樣抓");
+});
+
+test("規則 7b:新鮮時間戳 + 亂數依出現順序編號;舊時間戳、位置錯配都抓得到", () => {
+  const [a, b] = mctxs();
+  const o = { url: `${OLDB}lp-images/1/${TS1}.webp`, path: `1/${TS1}.webp`, v: `${OLDB}thumbnails/2.webp?v=${TS1}` };
+  const n = { url: `${NEWB}lp-images/1/${TS2}.webp`, path: `1/${TS2}.webp`, v: `${NEWB}thumbnails/2.webp?v=${TS2}` };
+  assert.deepEqual(deepDiff(normalize(o, a), normalize(n, b)), []);
+  // 同一個時間戳在 OLD 出現兩次、NEW 卻是兩個不同時間戳 → 編號不同 → 抓到
+  const [c, d] = mctxs();
+  const n2 = { url: `${NEWB}lp-images/1/${TS2}.webp`, path: `1/${String(RUN + 1999)}.webp`, v: n.v };
+  assert.ok(deepDiff(normalize(o, c), normalize(n2, d)).length > 0);
+  // 不是本次執行的時間戳(固定資料 1700000000000)→ 不正規化,照樣逐字比
+  const [e, f] = mctxs();
+  assert.equal(deepDiff(normalize({ p: "temp_1700000000000_abc123.webp" }, e), normalize({ p: "temp_1700000000001_abc123.webp" }, f)).length, 1);
+  // 亂數部分黏在時間戳後面(`{ts}{rand4}`、`{ts}-{rand6}`、`{ts}_{rand6}`)整段視為一個記號
+  const [g, h] = mctxs();
+  assert.deepEqual(deepDiff(normalize([`12/cover_${TS1}a1b2.webp`, `c/${TS1}-x9y8z7.png`], g), normalize([`12/cover_${TS2}zzzz.webp`, `c/${TS2}-000000.png`], h)), []);
+  // OLD 兩處是同一個檔名記號、NEW 兩處是不同記號 → 第二個值不同
+  const [i, j] = mctxs();
+  assert.equal(deepDiff(normalize([`a/${TS1}-aaaaaa.png`, `a/${TS1}-aaaaaa.png`], i), normalize([`a/${TS2}-bbbbbb.png`, `a/${TS2}-cccccc.png`], j)).length, 1);
+});
+
+test("規則 7b:pairNewFiles 依內容配對 —— 內容不同或樣式不同就對不上", async () => {
+  const { pairNewFiles } = await import("../media.js");
+  const [a, b] = mctxs();
+  const seed = new Set<string>();
+  pairNewFiles(seed, [{ path: `public/lp-images/1/${TS1}.webp`, sha256: "x", bytes: 1 }, { path: `public/lp-images/1/${String(RUN + 9)}.webp`, sha256: "y", bytes: 1 }],
+    [{ path: `public/lp-images/1/${String(RUN + 7)}.webp`, sha256: "y", bytes: 1 }, { path: `public/lp-images/1/${TS2}.webp`, sha256: "x", bytes: 1 }], a, b);
+  assert.equal(normalize(`1/${TS1}.webp`, a), normalize(`1/${TS2}.webp`, b), "內容 x 的兩個檔配成同一號");
+  assert.equal(normalize(`1/${String(RUN + 9)}.webp`, a), normalize(`1/${String(RUN + 7)}.webp`, b), "內容 y 的兩個檔配成同一號");
+  assert.notEqual(normalize(`1/${TS1}.webp`, a), normalize(`1/${String(RUN + 7)}.webp`, b));
+});

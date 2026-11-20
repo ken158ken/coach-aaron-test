@@ -21,6 +21,7 @@ import { isAdminEmail } from "../middleware/coachAuth.js";
 import { logger } from "../utils/logger.js";
 import { createNotification } from "../utils/notifications.js";
 import { IMAGE_BUCKETS } from "../utils/imageStorage.js";
+import * as mediaStore from "../storage/mediaStore.js";
 
 /** 聊天圖片 bucket（常數集中在 utils/imageStorage.ts） */
 const CHAT_IMAGE_BUCKET = IMAGE_BUCKETS.CHAT;
@@ -633,21 +634,16 @@ router.post(
         const random = Math.random().toString(36).slice(2, 8);
         imagePath = `${id}/${stamp}-${random}.${ext}`;
 
-        const { error: upErr } = await supabaseAdmin.storage
-          .from(CHAT_IMAGE_BUCKET)
-          .upload(imagePath, file.buffer, {
-            contentType: file.mimetype,
-            cacheControl: "604800", // 7 天
-          });
-        if (upErr) {
-          logger.error("圖片上傳失敗", upErr);
+        // 本機檔案(storage/mediaStore.ts);upsert 預設 false(= 原 storage-js 預設)。
+        // 原本的 cacheControl "604800"(7 天)改由 /media 供應端對 chat-images 給同樣的 max-age
+        try {
+          await mediaStore.upload(CHAT_IMAGE_BUCKET, imagePath, file.buffer, { contentType: file.mimetype });
+        } catch (upErr) {
+          logger.error("圖片上傳失敗", upErr as Error);
           res.status(500).json({ error: "圖片上傳失敗" });
           return;
         }
-        const { data: pub } = supabaseAdmin.storage
-          .from(CHAT_IMAGE_BUCKET)
-          .getPublicUrl(imagePath);
-        imageUrl = pub.publicUrl;
+        imageUrl = mediaStore.publicUrl(CHAT_IMAGE_BUCKET, imagePath);
       }
 
       const msg = await db.one<{ id: number; content: string; image_url: string | null; message_type?: string }>(

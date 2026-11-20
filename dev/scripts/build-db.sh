@@ -67,6 +67,12 @@ psql_db postgres -c "ALTER DATABASE oracle SET timezone TO 'UTC'" -c "ALTER DATA
 # oracle 記錄每條 SQL:改寫者可以看 PostgREST(標準答案)實際跑了什麼(規範 §1)
 psql_db postgres -c "ALTER DATABASE oracle SET log_statement TO 'all'"
 psql_db cand -1 <"$DEV_DIR/schema/90-cand-strip-supabase.sql"
+# cand = 正式架構:資料庫內容裡的自家檔案網址改寫成新網址(= 切換日步驟;W6,docs/檔案儲存.md)。
+# 假資料的舊網址一律是 https://contractref.supabase.co/storage/v1/object/public/…(= 對照環境 OLD 的公開網址)。
+echo "== cand:自家檔案網址改寫(backend/scripts/media-url-rewrite.ts)"
+( cd "$REPO_DIR/backend" && DATABASE_URL="postgres://postgres:${PG_SUPERUSER_PASSWORD}@127.0.0.1:${PG_PORT}/cand" \
+    node --import tsx scripts/media-url-rewrite.ts --ref contractref --to https://aaron-coach.example.test/media/ --apply \
+    | sed -n '1p' | sed 's/^/  /' ) || { echo "✗ 網址改寫失敗(或改寫後仍有 supabase.co 殘留)"; exit 1; }
 psql_db cand -c "SELECT _dev.take_snapshot()" >/dev/null
 
 "${COMPOSE[@]}" up -d postgrest postgrest-cand >/dev/null 2>&1

@@ -27,7 +27,7 @@
  */
 
 import sharp from "sharp";
-import { supabaseAdmin } from "../config/supabase.js";
+import * as mediaStore from "../storage/mediaStore.js";
 import { logger } from "./logger.js";
 import {
   ALL_IMAGE_BUCKETS,
@@ -192,10 +192,9 @@ export function buildEntityKey(entity: ImageEntity, rawKey: unknown): string | n
   }
 }
 
-/** 取得 bucket 內某物件的 public URL */
+/** 取得 bucket 內某物件的 public URL(`${PUBLIC_MEDIA_BASE}<bucket>/<path>`,storage/mediaStore.ts) */
 export function publicUrlFor(bucket: ImageBucket, path: string): string {
-  const { data } = supabaseAdmin.storage.from(bucket).getPublicUrl(path);
-  return data.publicUrl;
+  return mediaStore.publicUrl(bucket, path);
 }
 
 /** 兩個 URL 是否指向同一個 storage 物件（忽略 cache-bust query） */
@@ -247,12 +246,12 @@ async function uploadWebp(
   path: string,
   buffer: Buffer,
 ): Promise<UploadResult> {
-  const { error } = await supabaseAdmin.storage.from(bucket).upload(path, buffer, {
-    contentType: "image/webp",
-    cacheControl: "31536000",
-    upsert: false,
-  });
-  if (error) throw new Error(`Storage 上傳失敗（${bucket}/${path}）：${error.message}`);
+  // 原 Supabase upload 的 cacheControl "31536000" 改由 /media 供應端統一給(storage/mediaHttp.ts)
+  try {
+    await mediaStore.upload(bucket, path, buffer, { contentType: "image/webp", upsert: false });
+  } catch (err) {
+    throw new Error(`Storage 上傳失敗（${bucket}/${path}）：${(err as Error).message}`);
+  }
   return { url: publicUrlFor(bucket, path), path };
 }
 
@@ -350,9 +349,12 @@ export async function finalizeImageUrl(params: {
   // 用 copy 而非 move：若之後的 DB 回寫失敗，DB 仍指向 temp URL，
   // 而 temp 檔還活著（24h 內），圖片不會瞬間變死連結；
   // temp 副本由每日 cron 的 TTL 步驟回收。
-  const { error } = await supabaseAdmin.storage
-    .from(parsed.bucket)
-    .copy(parsed.path, target);
+  let error: Error | null = null;
+  try {
+    await mediaStore.copy(parsed.bucket, parsed.path, target);
+  } catch (err) {
+    error = err as Error;
+  }
 
   if (error) {
     logger.error("finalizeImageUrl 複製失敗，沿用暫存 URL", error, {
@@ -439,16 +441,9 @@ export async function removeStorageFiles(
   for (let i = 0; i < paths.length; i += 100) {
     const batch = paths.slice(i, i + 100);
     try {
-      const { error } = await supabaseAdmin.storage.from(bucket).remove(batch);
-      if (error) {
-        logger.warn("Storage 刪除部分失敗", {
-          bucket,
-          batchSize: batch.length,
-          error: error.message,
-        });
-      } else {
-        removed += batch.length;
-      }
+      // 不存在的路徑略過、不報錯(= Supabase);整批成功才計數(與原程式相同:計的是「送出刪除的張數」)
+      await mediaStore.remove(bucket, batch);
+      removed += batch.length;
     } catch (err) {
       logger.warn("Storage 刪除例外", { bucket, error: (err as Error)?.message });
     }
@@ -514,30 +509,25 @@ export async function listFiles(
     let offset = 0;
 
     while (out.length < limit) {
-      const { data, error } = await supabaseAdmin.storage.from(bucket).list(dir, {
-        limit: 100,
-        offset,
-        sortBy: { column: "name", order: "asc" },
-      });
-      if (error) {
-        logger.warn("Storage list 失敗", { bucket, dir, error: error.message });
+      let data: mediaStore.ListItem[];
+      try {
+        data = await mediaStore.list(bucket, dir, { limit: 100, offset, order: "asc" });
+      } catch (err) {
+        logger.warn("Storage list 失敗", { bucket, dir, error: (err as Error).message });
         break;
       }
-      if (!data || data.length === 0) break;
+      if (data.length === 0) break;
 
       for (const item of data) {
         const path = dir ? `${dir}/${item.name}` : item.name;
-        // Supabase 用 id === null 表示這是「資料夾」（其實是路徑前綴）
-        if (item.id === null) {
+        // 子資料夾(= Supabase 的 id === null)
+        if (item.isFolder) {
           if (options.recursive) queue.push(path);
           continue;
         }
         out.push({
           path,
-          createdAt:
-            (item.created_at as string | undefined) ??
-            (item.updated_at as string | undefined) ??
-            null,
+          createdAt: item.createdAt ?? item.updatedAt ?? null,
         });
         if (out.length >= limit) break;
       }

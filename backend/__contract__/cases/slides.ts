@@ -1,5 +1,6 @@
 /** routes/slides.ts —— 學員見證 / 相片輪播(公開 + 管理 CRUD + 單列設定表) */
 import { defineCases } from "../lib/define.js";
+import { SEED } from "../lib/mediaFixtures.js";
 
 const CLD = "https://res.cloudinary.com/daejq0zo9/image/upload/v1/test/s.jpg";
 
@@ -49,4 +50,8 @@ export default defineCases("slides", [
   { name: "輪播 刪除", as: "admin", method: "DELETE", path: "/api/slides/admin/gallery/1", write: true },
   { name: "輪播 刪除 id 格式錯 → 500", as: "admin", method: "DELETE", path: "/api/slides/admin/gallery/abc", write: true, expectStatus: 500 },
   { name: "輪播 刪除 會員 → 403", as: "member", method: "DELETE", path: "/api/slides/admin/gallery/1", write: true, expectStatus: 403 },
+
+  // ── W6:見證照片 temp → {id}/photo_…;刪見證 → 清整個 {id}/ ──
+  { name: "W6 見證 新增 本站暫存照片 → finalize", as: "admin", method: "POST", path: "/api/slides/admin/testimonials", write: true,
+    body: { imageUrl: `@@MEDIA@@${SEED.contentTemp}`, name: "學員 W6", achievement: "", quote: "", sortOrder: 9 } },
 ]);

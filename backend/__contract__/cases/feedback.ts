@@ -4,10 +4,11 @@
  * 訊息編輯 / 刪除只限作者本人。越權案例:會員打 admin 端點(403)、未登入(401)、admin A 改 / 刪 admin B 的訊息(403)、
  * 會員讀私有圖(403)、作者已刪除(author_user_id NULL)的訊息任何人都不能改。
  *
- * 限制:runner 只送 JSON 本體,multipart 附圖(attachImages → feedback_images INSERT + Storage upload)打不到,
- * 該段只靠程式審查(見回報)。
+ * W6:multipart 附圖(attachImages → 私有 bucket 落檔 + feedback_images INSERT)與私有圖讀取(真的檔案)都有案例;
+ * 檔案系統最終狀態逐檔比(lib/media.ts)。
  */
 import { defineCases, PARALLEL_NOTIFICATIONS } from "../lib/define.js";
+import { PNG_A, PNG_B, PNG_C, PNG_D, png, dataUrl, SEED } from "../lib/mediaFixtures.js";
 
 const T1 = "10000000-0000-4000-8000-000000000001"; // 教練開的串,3 則訊息,第 1 則有圖
 const T2 = "10000000-0000-4000-8000-000000000002"; // resolved,1 則訊息(有圖、original_name 空)
@@ -126,4 +127,14 @@ export default defineCases("feedback", [
   { name: "刪作者已刪除的訊息 → 403", as: "admin", method: "DELETE", path: `/api/feedback/messages/${M3}`, write: true, expectStatus: 403 },
   { name: "刪訊息 不存在 → 404", as: "coach", method: "DELETE", path: `/api/feedback/messages/${NOPE}`, write: true, expectStatus: 404 },
   { name: "刪訊息 會員 → 403", as: "member", method: "DELETE", path: `/api/feedback/messages/${M1}`, write: true, expectStatus: 403 },
+
+  // ── W6:附圖(multipart → 私有 bucket + feedback_images INSERT)與私有圖讀取 ──
+  { name: "W6 建串 附兩張圖", as: "coach", method: "POST", path: "/api/feedback/admin", write: true, expectStatus: 201,
+    multipart: { fields: { title: "附圖的串", content: "看圖" }, files: [png("images", PNG_A, "一.png"), png("images", PNG_B, "")] }, ...PARALLEL_NOTIFICATIONS },
+  { name: "W6 建串 只有圖沒有內容", as: "admin", method: "POST", path: "/api/feedback/admin", write: true, expectStatus: 201,
+    multipart: { fields: { title: "只有圖" }, files: [png("images", PNG_C, "截圖 1.png")] }, ...PARALLEL_NOTIFICATIONS },
+  { name: "W6 回覆 附圖(不支援的格式被略過)", as: "coach", method: "POST", path: `/api/feedback/admin/${T3}/messages`, write: true, expectStatus: 201,
+    multipart: { fields: { content: "補圖", authorRole: "coach" }, files: [png("images", PNG_D, "d.png"), { field: "images", filename: "x.html", contentType: "text/html", data: "<b>x</b>" }] },
+    ...PARALLEL_NOTIFICATIONS },
+  { name: "W6 私有圖 T1 第二張(檔案在 bucket、沒有 DB 列)猜路徑 → 不存在", as: "coach", method: "GET", path: "/api/feedback/images/12000000-0000-4000-8000-0000000000ff/file", expectStatus: 404 },
 ]);

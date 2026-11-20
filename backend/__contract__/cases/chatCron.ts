@@ -1,4 +1,5 @@
-/** routes/chatCron.ts(G1 改寫:8 條查詢 / 1 端點;fixture 31-g1-chat.sql 補過期資料) */
+/** routes/chatCron.ts(G1 改寫:8 條查詢 / 1 端點;fixture 31-g1-chat.sql 補過期資料)
+ * W6:過期訊息的圖檔真的在 chat-images(dev/fixtures/media/)→ 刪檔結果逐檔比。超過 1000 則(KD-13)在 storage/__tests__/cron.test.ts。 */
 import { defineCases } from "../lib/define.js";
 
 const CRON = { authorization: "Bearer contract-cron-secret-0123456789abcdef" };

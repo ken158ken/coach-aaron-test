@@ -3,7 +3,7 @@
  * @module lib/cloudinary
  *
  * @description
- * 全站圖片來源有三種（見 `lib/imageUrl.ts`）：Cloudinary、自家 Supabase Storage
+ * 全站圖片來源有三種（見 `lib/imageUrl.ts`）：Cloudinary、自家檔案(/media/;過渡期含舊 Supabase Storage 網址)
  * 公開網址、站內相對路徑。只有 Cloudinary 支援「URL 轉換參數」做即時縮圖，
  * 因此本模組只處理 `res.cloudinary.com/.../image/upload/...` 的網址，
  * 其餘來源**原樣回傳**（呼叫端可以無差別套用，不必自己判斷來源）。
@@ -61,7 +61,7 @@ export interface CloudinaryUrlOptions {
 /**
  * 產生指定寬度的 Cloudinary 網址。
  *
- * - 非 Cloudinary（Supabase Storage／站內相對路徑／外站）→ 原樣回傳
+ * - 非 Cloudinary（自家 /media/ 檔案／站內相對路徑／外站）→ 原樣回傳
  * - 網址尚無轉換段 → 插入 `f_auto,q_auto,w_{w}`
  * - 已有轉換段且含 `w_` → **替換**該寬度（舊的寫死 `w_900` 可被縮小）
  * - 已有轉換段但無 `w_` → 把 `w_{w}` 併進該轉換段

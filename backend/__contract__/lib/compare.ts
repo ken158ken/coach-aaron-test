@@ -10,6 +10,12 @@
  *   6. 資料庫表的整表比對**與列順序無關**(compareRowSets):dump 的列序依主鍵,主鍵是隨機 uuid 的表新增列的位置不固定;
  *      先依「正規化後的內容」把兩邊的列排序(canonicalSort)再逐列嚴格比對——列的內容、列數、uuid 對應關係照樣全比。
  *      案例的 ignoreColumns(表.欄)→ 該欄在兩邊都刪除後再比(只用在真的隨機 / 依時間的欄,要寫理由)。
+ *   7. 檔案儲存(W6,lib/media.ts):
+ *      a. 自家檔案公開網址的前綴:每邊只把**自己的**前綴換成 "<MEDIA>/"(OLD = 舊 Supabase 網址、NEW = /media/ 新網址)。
+ *         理由:網址形式是刻意改的(plans/66 §A.5);NEW 若寫出舊網址,不會被換掉 → 照樣報差異。
+ *      b. 字串裡「這次執行當下」的 13 位毫秒時間戳(Date.now();後面可能黏 4–6 碼亂數,即上傳檔名的 `{ts}{rand}`)
+ *         → 新產生的檔案先依內容配對成 "<FILE#n>"(media.ts pairNewFiles),其餘依出現順序 "<TS#n>"。
+ *         理由:檔名 / cache-bust 參數含時間戳 + Math.random(),兩邊必然不同;只認「執行開始前 1 分鐘之後」的時間戳。
  *   其餘一律嚴格:值、型別、**物件鍵順序**都要相同(Express res.json 輸出的位元組就由鍵順序決定)。
  */
 const ISO_TS = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?$/;
@@ -20,10 +26,40 @@ export interface NormalizeCtx {
   runStart: number;
   knownUuids: Set<string>;
   uuidMap: Map<string, string>;
+  /** 規則 7a:這一邊自己的自家檔案網址前綴(→ "<MEDIA>/") */
+  mediaPrefixes: string[];
+  /** 規則 7b:時間戳記號 → "<FILE#n>" / "<TS#n>" */
+  tsMap: Map<string, string>;
+  tsSeq: number;
+  fileSeq?: number;
 }
 
-export function newCtx(runStart: number, knownUuids: Set<string>): NormalizeCtx {
-  return { runStart, knownUuids, uuidMap: new Map() };
+export function newCtx(runStart: number, knownUuids: Set<string>, mediaPrefixes: string[] = []): NormalizeCtx {
+  return { runStart, knownUuids, uuidMap: new Map(), mediaPrefixes, tsMap: new Map(), tsSeq: 0 };
+}
+
+/** 規則 7b 的記號:13 位毫秒時間戳 + 可選的 [-_] 與 1–6 碼 base36 亂數(前面不能緊接數字) */
+export const GEN_TOKEN_SOURCE = "(?<!\\d)\\d{13}(?:[-_]?[0-9a-z]{1,6})?";
+const GEN_TOKEN = new RegExp(GEN_TOKEN_SOURCE, "g");
+
+/** 13 位數字是否為「本次執行當下」的毫秒時間戳(執行開始前 1 分鐘 ~ 現在 + 1 小時) */
+export function isFreshMs(digits: string): boolean {
+  const t = Number(digits);
+  return Number.isFinite(t) && t >= FRESH_SINCE && t <= Math.max(Date.now(), FRESH_SINCE) + 3_600_000;
+}
+
+function mediaAndTokens(v: string, ctx: NormalizeCtx, assign: boolean): string {
+  let out = v;
+  for (const p of ctx.mediaPrefixes ?? []) if (p && out.includes(p)) out = out.split(p).join("<MEDIA>/");
+  return out.replace(GEN_TOKEN, (m) => {
+    if (!isFreshMs(m.slice(0, 13))) return m;
+    const hit = ctx.tsMap.get(m);
+    if (hit) return hit;
+    if (!assign) return "<TS>";
+    const label = `<TS#${++ctx.tsSeq}>`;
+    ctx.tsMap.set(m, label);
+    return label;
+  });
 }
 
 function normScalar(v: unknown, ctx: NormalizeCtx): unknown {
@@ -35,12 +71,13 @@ function normScalar(v: unknown, ctx: NormalizeCtx): unknown {
     return ctx.uuidMap.get(k);
   }
   // 字串裡夾帶的新 uuid(例如上傳路徑 "conv/<uuid>/x.webp")
-  return v.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, (m) => {
+  const withUuids = v.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, (m) => {
     const k = m.toLowerCase();
     if (ctx.knownUuids.has(k)) return m;
     if (!ctx.uuidMap.has(k)) ctx.uuidMap.set(k, `<UUID#${ctx.uuidMap.size + 1}>`);
     return ctx.uuidMap.get(k)!;
   });
+  return mediaAndTokens(withUuids, ctx, true);
 }
 
 export function normalize(v: unknown, ctx: NormalizeCtx): unknown {
@@ -165,11 +202,12 @@ export function canonicalKey(v: unknown, ctx: NormalizeCtx): string {
     if (JWT.test(x)) return "<JWT>";
     const t = parseTs(x);
     if (t !== null && t >= FRESH_SINCE) return "<NOW>";
-    return x.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, (m) => {
+    const withUuids = x.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, (m) => {
       const k = m.toLowerCase();
       if (ctx.knownUuids.has(k)) return m;
       return ctx.uuidMap.get(k) ?? "<UUID>";
     });
+    return mediaAndTokens(withUuids, ctx, false);
   };
   return JSON.stringify(conv(v));
 }

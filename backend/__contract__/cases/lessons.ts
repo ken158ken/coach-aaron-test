@@ -1,5 +1,6 @@
 /** routes/lessons.ts(G3 改寫:12 條查詢;7 個端點) */
 import { defineCases } from "../lib/define.js";
+import { PNG_A, PNG_B, PNG_C, PNG_D, png, dataUrl, SEED } from "../lib/mediaFixtures.js";
 
 const LOOM_A = "https://www.loom.com/share/0123456789abcdef0123456789abcdef";
 const LOOM_B = "https://www.loom.com/share/fedcba9876543210fedcba9876543210";
@@ -84,4 +85,13 @@ export default defineCases("lessons", [
 
   // ---- 上傳截圖(不碰 DB)。成功路徑的檔名含時間戳 + 亂數、公開網址含各自閘道埠 → 兩邊必然不同,只測錯誤分支 ----
   { name: "上傳截圖 無效 data URL → 400", as: "admin", method: "POST", path: "/api/lessons/upload-thumbnail", body: { image: "nope" }, write: true, expectStatus: 400 },
+
+  // ── W6:縮圖 temp → {id}/thumb_{ts}{rand}.webp(copy;temp 副本留給 cron)──
+  { name: "W6 上傳截圖(base64 → lesson-thumbnails/temp/)", as: "admin", method: "POST", path: "/api/lessons/upload-thumbnail", write: true, body: { image: dataUrl(PNG_B) } },
+  { name: "W6 新增 本站暫存縮圖 → finalize", as: "admin", method: "POST", path: "/api/lessons", write: true,
+    body: { title: "暫存縮圖", loom_url: LOOM_A, duration_seconds: 5, thumbnail_url: `@@MEDIA@@${SEED.lessonTemp}` } },
+  { name: "W6 更新 本站暫存縮圖 → finalize", as: "admin", method: "PUT", path: "/api/lessons/3", write: true,
+    body: { thumbnail_url: `@@MEDIA@@${SEED.lessonTemp}` } },
+  { name: "W6 更新 暫存檔不存在 → finalize 失敗沿用暫存網址", as: "admin", method: "PUT", path: "/api/lessons/3", write: true,
+    body: { thumbnail_url: "@@MEDIA@@lesson-thumbnails/temp/thumb_1700000000009_none00.webp" } },
 ]);
