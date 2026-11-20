@@ -4,7 +4,11 @@ set -euo pipefail
 DEV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_DIR="$(cd "$DEV_DIR/.." && pwd)"
 ENV_FILE="$DEV_DIR/.env"
-COMPOSE=(docker compose -f "$DEV_DIR/compose.yml" --env-file "$ENV_FILE")
+# 平行改寫時每個 worktree 用不同的 DEV_SLOT(0–4):compose 專案名與所有埠都錯開,互不干擾。
+# 第一次 up 時寫進 dev/.env,之後以 .env 為準。
+DEV_SLOT_FROM_ENV=$(grep -s '^DEV_SLOT=' "$ENV_FILE" | cut -d= -f2 || true)
+DEV_SLOT="${DEV_SLOT_FROM_ENV:-${DEV_SLOT:-0}}"
+COMPOSE=(docker compose -p "aaron-pg-dev${DEV_SLOT/#0/}" -f "$DEV_DIR/compose.yml" --env-file "$ENV_FILE")
 
 gen_secret() { head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c "${1:-40}"; }
 
@@ -13,9 +17,12 @@ ensure_env() {
     umask 077
     cat >"$ENV_FILE" <<EOF
 # aaron-coach pure-pg 對照環境(拋棄式)。由 dev/scripts/up.sh 產生,0600,不進 git。
-PG_PORT=55432
-PGRST_PORT=55433
-PGRST_CAND_PORT=55435
+DEV_SLOT=${DEV_SLOT}
+PG_PORT=$((55432 + DEV_SLOT * 100))
+PGRST_PORT=$((55433 + DEV_SLOT * 100))
+PGRST_CAND_PORT=$((55435 + DEV_SLOT * 100))
+# 對照測試 runner 用的埠:OLD/NEW 後端 = +9/+10、假閘道 = +19/+20
+CONTRACT_PORT_BASE=$((55432 + DEV_SLOT * 100))
 PG_SUPERUSER_PASSWORD=$(gen_secret 40)
 AUTHENTICATOR_PASSWORD=$(gen_secret 40)
 APP_PASSWORD=$(gen_secret 40)

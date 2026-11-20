@@ -22,8 +22,11 @@ import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import { join, relative, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const require = createRequire(join(ROOT, "backend", "package.json"));
+const SELF_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const rootIdx = process.argv.indexOf("--root");
+// --root <目錄>:掃別的工作目錄(例如 dev/.baseline = 改寫前的原始碼)
+const ROOT = rootIdx >= 0 ? process.argv[rootIdx + 1] : SELF_ROOT;
+const require = createRequire(join(SELF_ROOT, "backend", "package.json"));
 const ts = require("typescript");
 
 const args = process.argv.slice(2);

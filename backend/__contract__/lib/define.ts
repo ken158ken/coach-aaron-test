@@ -59,6 +59,11 @@ export interface ContractCase {
    * id 對應 docs/SQL-改寫規範.md §9 的清單。
    */
   knownDiff?: { id: string; reason: string };
+  /**
+   * 預期 OLD 回的狀態碼(選填)。有寫時:OLD 不是這個碼 → 警告(案例沒打到想測的路徑);
+   * 兩邊都 5xx 且這裡寫了 5xx → 不再警告(刻意測錯誤路徑)。
+   */
+  expectStatus?: number;
   /** 要比對寫入差異的表(預設:全部表) */
   tables?: string[];
 }

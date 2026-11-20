@@ -55,6 +55,21 @@ test("tx:COMMIT / ROLLBACK;fn 自己丟的錯原樣往外", async () => {
   assert.ok(out > 0);
 });
 
+test("多筆 insert:json_populate_recordset(缺鍵 → NULL,同 postgrest-js defaultToNull)", async () => {
+  class Rollback extends Error {}
+  let rows: Array<{ label: string; sub: string | null }> = [];
+  await assert.rejects(db.tx(async (t) => {
+    rows = await t.many(
+      `INSERT INTO marquee_items (type, label, sub)
+       SELECT type, label, sub FROM json_populate_recordset(null::marquee_items, $1::json)
+       RETURNING label, sub`,
+      [db.json([{ type: "cert", label: "a", sub: "x" }, { type: "stat", label: "b" }])],
+    );
+    throw new Rollback();
+  }), (e) => e instanceof Rollback);
+  assert.deepEqual(rows, [{ label: "a", sub: "x" }, { label: "b", sub: null }]);
+});
+
 test("session:TimeZone=UTC、statement_timeout 生效", async () => {
   assert.equal((await db.one<{ tz: string }>("SELECT current_setting('TimeZone') AS tz")).tz, "UTC");
   assert.equal((await db.one<{ t: string }>("SELECT current_setting('statement_timeout') AS t")).t, "15s");

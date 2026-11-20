@@ -3,8 +3,7 @@
 # - 只綁 127.0.0.1;不接任何正式 docker 網路;volume 拋棄式(dev/scripts/down.sh 會整組刪除)
 # - postgrest 只在這裡當「標準答案」(舊程式 supabase-js 的後端),**絕不進正式架構**
 # - 密碼由 dev/scripts/up.sh 產生在 dev/.env(0600,不進 git)
-name: aaron-pg-dev
-
+# - 專案名由 dev/scripts/lib.sh 以 -p aaron-pg-dev<DEV_SLOT> 指定(平行改寫時每個 worktree 一個 slot)
 services:
   pg:
     image: postgres:18

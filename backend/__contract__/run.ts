@@ -19,14 +19,16 @@ import { devEnv, REPO_DIR } from "./lib/devenv.js";
 import { Gateway, type SideEffect } from "./lib/gateway.js";
 import { ensureBaseline, startApp, stopApp, OUT_DIR, type AppProc } from "./lib/apps.js";
 import { sides } from "./lib/dbstate.js";
-import { newCtx, normalize, sortUnordered, dropIgnored, deepDiff, type Diff } from "./lib/compare.js";
+import { newCtx, normalize, sortUnordered, dropIgnored, deepDiff, setFreshSince, type Diff } from "./lib/compare.js";
 import { tokenFor, type CaseFile, type ContractCase } from "./lib/define.js";
 import { listEndpoints, matchEndpoint } from "./lib/endpoints.js";
 
 const argv = process.argv.slice(2);
 const arg = (k: string) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : undefined; };
 const flag = (k: string) => argv.includes(k);
-const PORTS = { oldApp: 55441, newApp: 55442, oldGw: 55451, newGw: 55452 };
+// 埠依 dev/.env 的 CONTRACT_PORT_BASE(DEV_SLOT 錯開),平行跑的 worktree 不會撞
+const PORT_BASE = Number(devEnv().CONTRACT_PORT_BASE || 55432);
+const PORTS = { oldApp: PORT_BASE + 9, newApp: PORT_BASE + 10, oldGw: PORT_BASE + 19, newGw: PORT_BASE + 20 };
 
 interface Resp { status: number; headers: Record<string, string>; body: unknown; raw: string; bytes: number }
 type Verdict = "PASS" | "FAIL" | "KNOWN_DIFF" | "KNOWN_DIFF_GONE";
@@ -102,7 +104,7 @@ async function main() {
   const coverageLines = [...byFile.entries()].sort().map(([f, s]) => `${f.padEnd(26)} ${String(s.covered).padStart(3)}/${String(s.total).padEnd(3)}${s.covered === s.total ? " ✓" : ""}`);
   if (flag("--coverage")) {
     console.log(`端點涵蓋率:${covered.size}/${eps.length}\n` + coverageLines.join("\n"));
-    if (flag("--missing")) for (const e of eps) if (!covered.has(`${e.method} ${e.path}`)) console.log(`  缺 ${e.method} ${e.path}  (${e.file}:${e.line})`);
+    if (flag("--missing") || arg("--file")) for (const e of eps) if (!covered.has(`${e.method} ${e.path}`)) console.log(`  缺 ${e.method} ${e.path}  (${e.file}:${e.line})`);
     return;
   }
 
@@ -114,6 +116,7 @@ async function main() {
   let apps: AppProc[] = [];
   const results: Result[] = [];
   const runStart = Date.now();
+  setFreshSince(runStart);
   try {
     await Promise.all([db.oracle.reset(), db.cand.reset()]);
     const [fpO, fpC] = await Promise.all([db.oracle.fingerprint(), db.cand.fingerprint()]);
@@ -157,7 +160,8 @@ async function main() {
         diffs.push(...deepDiff(normalize(dO, ctxO), normalize(dN, ctxN), `資料庫.${t}`));
       }
       if (!c.write && (chO.length || chN.length)) warnings.push(`讀取案例卻改了資料:${[...new Set([...chO, ...chN])].join(", ")}(該標 write: true)`);
-      if (ro.status >= 500 && rn.status >= 500) warnings.push(`兩邊都 ${ro.status}:案例可能沒打到正常路徑,或是既有 bug`);
+      if (c.expectStatus !== undefined && ro.status !== c.expectStatus) warnings.push(`OLD 回 ${ro.status},案例預期 ${c.expectStatus}`);
+      if (ro.status >= 500 && rn.status >= 500 && c.expectStatus !== ro.status && !c.knownDiff) warnings.push(`兩邊都 ${ro.status}:案例可能沒打到正常路徑,或是既有 bug`);
       let verdict: Verdict = diffs.length ? "FAIL" : "PASS";
       if (c.knownDiff) verdict = diffs.length ? "KNOWN_DIFF" : "KNOWN_DIFF_GONE";
       const ep = matchEndpoint(eps, c.method, c.path);
@@ -179,8 +183,8 @@ async function main() {
   // 報表
   const count = (v: Verdict) => results.filter((r) => r.verdict === v).length;
   const pass = count("PASS"), fail = count("FAIL"), kd = count("KNOWN_DIFF"), gone = count("KNOWN_DIFF_GONE");
-  const rate = results.length ? (((pass + kd) / results.length) * 100).toFixed(1) : "0";
-  const summary = `通過 ${pass}、刻意差異 ${kd}、失敗 ${fail}${gone ? `、刻意差異消失 ${gone}` : ""} / 共 ${results.length}(通過率 ${rate}%);端點涵蓋 ${covered.size}/${eps.length}`;
+  const rate = results.length ? (((pass + kd + gone) / results.length) * 100).toFixed(1) : "0";
+  const summary = `通過 ${pass}、刻意差異 ${kd}、失敗 ${fail}${gone ? `、刻意差異尚未出現 ${gone}(該檔多半還沒改寫)` : ""} / 共 ${results.length}(通過率 ${rate}%);端點涵蓋 ${covered.size}/${eps.length}`;
   mkdirSync(OUT_DIR, { recursive: true });
   const md = [`# 對照測試報表`, ``, `- 時間:${new Date().toISOString()}`, `- 基準版:${baseRef}`, `- ${summary}`, ``,
     `| 結果 | 檔 | 案例 | 請求 | 身分 | 狀態 OLD/NEW | 寫入的表 | 備註 |`, `|---|---|---|---|---|---|---|---|`,
@@ -192,7 +196,7 @@ async function main() {
   const esc = (s: string) => s.replace(/[&<>]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[ch]!));
   writeFileSync(join(OUT_DIR, "contract-latest.html"), `<!DOCTYPE html><meta charset="utf-8"><title>對照測試</title><style>body{font:14px system-ui;margin:2em}td,th{border:1px solid #ccc;padding:4px 8px;vertical-align:top}table{border-collapse:collapse}.FAIL{background:#fdd}.KNOWN_DIFF{background:#ffd}.PASS{background:#efe}pre{margin:0;white-space:pre-wrap}</style><h1>對照測試</h1><p>${esc(summary)}</p><table><tr><th>結果<th>檔<th>案例<th>請求<th>OLD/NEW<th>差異</tr>${results.map((r) => `<tr class="${r.verdict}"><td>${r.verdict}<td>${esc(r.file)}<td>${esc(r.name)}<td><code>${esc(r.method + " " + r.path)}</code><td>${r.oldStatus}/${r.newStatus}<td><pre>${esc([r.knownDiff ?? "", ...r.warnings, ...r.diffs.map((d) => `${d.path}: ${JSON.stringify(d.old)?.slice(0, 200)} → ${JSON.stringify(d.new)?.slice(0, 200)}`)].filter(Boolean).join("\n"))}</pre></tr>`).join("")}</table>`);
   console.log(`\n${summary}\n報表:dev/out/contract-latest.md(.json / .html)`);
-  if (fail || gone) process.exitCode = 1;
+  if (fail) process.exitCode = 1;
 }
 
 main().catch((e) => { console.error(e); process.exitCode = 2; });

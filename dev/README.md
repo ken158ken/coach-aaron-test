@@ -1,0 +1,65 @@
+# dev/ — 純 PG 改寫的本機開發 / 對照環境(拋棄式)
+
+只綁 `127.0.0.1`、不接任何正式 docker 網路、資料全是假的。**PostgREST 只在這裡當「標準答案」,絕不進正式架構。**
+
+```bash
+bash dev/scripts/up.sh        # 起 PG 18 + PostgREST 14(第一次會產生 dev/.env 隨機密碼,0600,不進 git);重跑 = 重建資料庫
+bash dev/scripts/reset.sh     # 資料還原到快照(秒級)
+bash dev/scripts/down.sh      # 整組刪除(容器 + volume)
+cd backend && npm run test:db # db 模組:型別 / 介面 / 與 PostgREST 逐字比對
+cd backend && npm run contract            # 對照測試(OLD vs NEW),報表 dev/out/contract-latest.{md,json,html}
+```
+
+平行改寫:每個 worktree 用不同的 `DEV_SLOT`(0–4),第一次 `DEV_SLOT=N bash dev/scripts/up.sh` 寫進該 worktree 的 `dev/.env`,compose 專案名(`aaron-pg-devN`)與所有埠(+N×100)自動錯開。
+
+## 組成
+
+| 元件 | 埠(slot 0) | 用途 |
+|---|---|---|
+| `pg`(postgres:18,Debian) | 55432 | 三個庫:`aaron_ref`(樣板)、`oracle`(標準答案,保留 RLS / policy / Supabase stub,與雲端同)、`cand`(候選:RLS 關、沒有 Supabase 物件 = 正式架構;網站角色 `aaron_app_dev` 只有 DML) |
+| `postgrest`(v14.18) | 55433 | → oracle;舊程式(supabase-js)的後端 = 標準答案 |
+| `postgrest-cand`(v14.18) | 55435 | → cand;**過渡期**:NEW 裡還沒改寫的檔仍用 supabase-js,讓它們也落在 cand |
+| 對照 runner 起的行程 | 55441 / 55442(OLD / NEW 後端)、55451 / 55452(假 Supabase 閘道) | 跑完即關 |
+
+PostgREST 版本:Supabase 雲端 2025-12 起推送 v14(changelog「Data API upgrade to PostgREST v14」),之後沒有 v15/v16 的公告 → 取 v14 最新小版 14.18。雲端實際小版本待 W9 從 API 根路徑確認。
+
+## schema 從哪來
+
+`schema/01-cloud-public-schema-20261121.sql` = **雲端真實 public 結構**(主 session 2026-11-21 以 `pg_dump --schema-only --no-owner --no-privileges` 匯出;只有結構、沒有資料;51 張表 + 1 個 view = information_schema 看到的 52 個)。由 `scripts/extract-cloud-schema.sh` 從完整 dump 擷取 public 部分(auth / storage / realtime 等 Supabase 內部 schema 不收進 git)。
+
+載入順序(`scripts/build-db.sh`):`00-supabase-stubs.sql`(角色 anon/authenticated/service_role/authenticator、`auth.uid()/email()/jwt()`、`auth.users(id)`、storage 表)→ `01-cloud-public-schema-*.sql` → 假資料(`fixtures/10-*.sql`、`database/seed.sql`、`database/test_data_rich.sql`、`fixtures/2*.sql`、各組的 `fixtures/3*.sql`)→ `80-grants-and-snapshot.sql`(授權、`_dev.reset()` / `fingerprint()` / `dump_table()`)→ 複製成 oracle / cand → cand 再跑 `90-cand-strip-supabase.sql`。
+
+**雲端 schema 又變了**(有人在 SQL Editor 改東西)→ 主 session 重新匯出完整 dump 後:
+```bash
+bash dev/scripts/extract-cloud-schema.sh /path/to/supabase-full-schema-YYYYMMDD.sql   # 產生 schema/01-cloud-public-schema-YYYYMMDD.sql
+bash dev/scripts/up.sh                                                                # build-db 取日期最新的一份
+cd backend && npm run test:db && npm run contract && node --import tsx __contract__/tools/probe-selects.ts
+```
+(這三步不連 Supabase;真資料演練是 W9,另行處理。)
+
+### repo 的 database/schema.sql + migrations 為什麼不用
+
+與雲端對照(2026-11-21):repo 缺 `users`、`admin_whitelist`、`user_auth_tokens`、`homepage_banners` 四張表的 DDL;有雲端**不存在**的 `course_packages`、`package_courses`、`user_packages`、`order_items.package_id / item_type`(程式沒用到);缺雲端有的 `courses.course_banner_url`、`articles.article_banner_url`(程式有用);migration 038 依賴雲端既有資料。→ 以雲端為準。
+
+### 「推定的三張表」與真實結構的比較(推定版已刪,留紀錄)
+
+開工時沒有雲端 dump,先從程式碼與 `database/DATABASE_SCHEMA_REFERENCE.md` 推定;拿到真實結構後改用真實的。推定與實際的差別:
+
+| 表 | 推定對的 | 推定錯 / 漏的(實際) |
+|---|---|---|
+| `users` | 主鍵、auth_id UNIQUE、email UNIQUE、各時間欄為無時區 timestamp、軟刪除欄 | **沒有 `name` 欄**(推定有,依據是 bookings.ts 選了它 → 其實是既有 bug KD-04);`username` 有 UNIQUE 且 varchar(50);`password_hash` NOT NULL;`phone_number` 有 UNIQUE;`auth_id` 有外鍵 → `auth.users(id)` ON DELETE CASCADE |
+| `admin_whitelist` | email 可為 NULL 且 UNIQUE、phone_number UNIQUE、display_name | 有 CHECK `email_or_phone`;`added_by` 有外鍵 → users |
+| `user_auth_tokens` | 主鍵 token_id、user_id | 欄位完全不同:`token_type`、`token_value`、`provider`、`last_used_at`(文件過時);user_id NOT NULL + 外鍵 CASCADE。程式沒有讀寫這張表 |
+| `homepage_banners`(第四張,migration 009 才發現) | `background_url` | 主鍵叫 `banner_id`;另有 banner_type、title/subtitle/slides/swiper 的 jsonb 設定等 13 欄 |
+
+## 假資料
+
+`fixtures/10-fake-users.sql`(12 個使用者、4 筆白名單;身分對照見 `backend/__contract__/lib/define.ts` 的 `IDENTITIES`)、`fixtures/20-fake-data.sql`(其餘 40+ 張表:嵌入、count / 分頁用的 30+ 列表、null、UTC 午夜前後與微秒時間、bigint / numeric / 陣列 / jsonb / double)。全部虛構,email 一律 `@example.test`。各組補資料:新增 `fixtures/3N-<組>-*.sql`,不改既有列。
+
+## Supabase 專屬物件的處理
+
+| 物件 | oracle(標準答案) | cand / 正式架構 |
+|---|---|---|
+| RLS + 72 條 policy、`is_admin()` | 保留(與雲端相同;service_role 繞過,實際用不到) | 全部移除、RLS 關閉(plans/66 §A.6.3) |
+| `auth.uid()/email()/jwt()`、`auth.users` | 最小 stub | 不存在;`users.auth_id` 外鍵移除、欄位保留 |
+| anon / authenticated / service_role / authenticator | 有(PostgREST 用) | 不授權(service_role 只在過渡期給 postgrest-cand) |

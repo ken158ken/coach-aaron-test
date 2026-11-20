@@ -1,7 +1,8 @@
 /**
  * 正規化 + 深度比對。規則(每條都有理由,改這裡要同步改 docs/SQL-改寫規範.md §8.3):
- *   1. 「現在時間」:ISO 時間字串落在本次執行期間(開始前 1 分鐘 ~ 現在 + 1 分鐘)→ "<NOW>"。
- *      理由:now() / new Date() 兩邊各自執行,差幾毫秒。固定資料裡的時間都在 2026-11-21 之前,不受影響。
+ *   1. 「執行當下產生的時間」:同一位置的兩個 ISO 時間字串,若都晚於本次執行開始前 1 分鐘、且相差 ≤ 5 秒 → 視為相同。
+ *      理由:now() / new Date()(含 now() + 7 天這類預設值)兩邊各自執行,差幾毫秒。
+ *      固定資料裡的時間都早於執行開始,仍逐字比對。
  *   2. 新產生的 uuid(不在固定資料裡的)→ "<UUID#n>",n 依第一次出現順序。理由:gen_random_uuid() 兩邊不同。
  *   3. JWT 字串 → "<JWT>"。理由:iat/exp 依簽發時間。
  *   4. 案例的 unordered 路徑 → 依元素的 JSON 字串排序後再比。
@@ -29,11 +30,6 @@ function normScalar(v: unknown, ctx: NormalizeCtx): unknown {
     const k = v.toLowerCase();
     if (!ctx.uuidMap.has(k)) ctx.uuidMap.set(k, `<UUID#${ctx.uuidMap.size + 1}>`);
     return ctx.uuidMap.get(k);
-  }
-  if (ISO_TS.test(v)) {
-    // 無時區的 timestamp 欄(本站存 UTC 牆上時間)也當 UTC 解讀
-    const t = Date.parse(/[Zz]|[+-]\d\d:?\d\d$/.test(v) ? v : v + "Z");
-    if (!Number.isNaN(t) && t >= ctx.runStart - 60_000 && t <= Date.now() + 60_000) return "<NOW>";
   }
   // 字串裡夾帶的新 uuid(例如上傳路徑 "conv/<uuid>/x.webp")
   return v.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, (m) => {
@@ -108,6 +104,22 @@ export interface Diff {
 }
 
 /** 嚴格深度比對(含鍵順序);回傳最多 limit 筆差異 */
+/** 規則 1:兩個都是「執行當下產生」的時間且相差 ≤ 5 秒 */
+let FRESH_SINCE = Number.POSITIVE_INFINITY;
+export function setFreshSince(t: number): void {
+  FRESH_SINCE = t - 60_000;
+}
+function parseTs(v: unknown): number | null {
+  if (typeof v !== "string" || !ISO_TS.test(v)) return null;
+  // 無時區的 timestamp 欄(本站存 UTC 牆上時間)也當 UTC 解讀
+  const t = Date.parse(/[Zz]$|[+-]\d\d:?\d\d$/.test(v) ? v : v + "Z");
+  return Number.isNaN(t) ? null : t;
+}
+function freshTimesEqual(a: unknown, b: unknown): boolean {
+  const ta = parseTs(a), tb = parseTs(b);
+  return ta !== null && tb !== null && ta >= FRESH_SINCE && tb >= FRESH_SINCE && Math.abs(ta - tb) <= 5_000;
+}
+
 export function deepDiff(a: unknown, b: unknown, path = "$", out: Diff[] = [], limit = 30): Diff[] {
   if (out.length >= limit) return out;
   if (Array.isArray(a) && Array.isArray(b)) {
@@ -126,6 +138,7 @@ export function deepDiff(a: unknown, b: unknown, path = "$", out: Diff[] = [], l
     }
     return out;
   }
+  if (freshTimesEqual(a, b)) return out;
   if (!Object.is(a, b) && JSON.stringify(a) !== JSON.stringify(b)) out.push({ path, old: a, new: b });
   else if (typeof a !== typeof b) out.push({ path, old: a, new: b, note: "型別不同" });
   return out;
