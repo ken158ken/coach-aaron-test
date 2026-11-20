@@ -5,11 +5,31 @@
 
 import express, { Request, Response, Router } from "express";
 import sharp from "sharp";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db, badInputAsNull, patchSet } from "../db/index.js";
 import { authenticateToken } from "../middleware/auth.js";
 import { logSecurityEvent } from "../utils/sanitizer.js";
 
 const router: Router = express.Router();
+
+// ===== SQL(具名常數;值一律 $n 參數)=====
+
+/**
+ * 已購課程(原 select:`*, course:course_id (course_id, course_title, course_slug, course_thumbnail_url, course_description)`)
+ * 多對一嵌入 → to_jsonb 子查詢(鍵順序 = PostgREST 的 jsonb 嵌入);沒有對應課程 → null。
+ */
+const USER_COURSES_SQL = `
+  SELECT uc.*,
+         (SELECT to_jsonb(c) FROM (
+            SELECT courses.course_id, courses.course_title, courses.course_slug,
+                   courses.course_thumbnail_url, courses.course_description
+              FROM courses WHERE courses.course_id = uc.course_id
+          ) c) AS course
+    FROM user_courses uc
+   WHERE uc.user_id = $1 AND uc.is_active = true
+   ORDER BY uc.access_granted_at DESC`;
+
+/** PUT /profile 可能出現的欄位(= 原 updateData 的鍵) */
+const PROFILE_PATCH_COLS = ["display_name", "phone_number", "updated_at"] as const;
 
 /** 頭像設定常數 */
 const AVATAR_CONFIG = {
@@ -37,27 +57,9 @@ router.get(
         return;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("user_courses")
-        .select(
-          `
-          *,
-          course:course_id (
-            course_id,
-            course_title,
-            course_slug,
-            course_thumbnail_url,
-            course_description
-          )
-        `,
-        )
-        .eq("user_id", userId)
-        .eq("is_active", true)
-        .order("access_granted_at", { ascending: false });
+      const data = await db.many(USER_COURSES_SQL, [userId]);
 
-      if (error) throw error;
-
-      res.json(data || []);
+      res.json(data);
     } catch (err) {
       console.error("Get user courses error:", err);
       res.status(500).json({ error: "取得購買課程失敗" });
@@ -83,12 +85,11 @@ router.get(
       }
 
       // 檢查是否為管理員
-      const { data: adminCheck } = await supabaseAdmin
-        .from("admin_whitelist")
-        .select("*")
-        .eq("user_id", userId)
-        .eq("is_active", true)
-        .single();
+      // 既有 bug(G4 回報 Q-U1):原查詢 `admin_whitelist.eq("user_id", userId)`,但雲端 admin_whitelist
+      // **沒有 user_id 欄**(dev/schema/01-cloud-public-schema-*.sql)→ PostgREST 42703、錯誤被忽略 →
+      // adminCheck 永遠 null,這個捷徑在正式站從未成立。改成 email 比對會「放寬權限」(管理員看到所有課程
+      // hasAccess: true),屬於行為變更,待使用者決定;改寫維持舊的可觀察行為:不走管理員捷徑、不發這條必敗的查詢。
+      const adminCheck: unknown = null;
 
       if (adminCheck) {
         res.json({ hasAccess: true, isAdmin: true });
@@ -96,12 +97,18 @@ router.get(
       }
 
       // 檢查是否已購買
-      const { data: userCourse } = await supabaseAdmin
-        .from("user_courses")
-        .select("user_course_id, is_active, access_expires_at")
-        .eq("user_id", userId)
-        .eq("course_id", courseId)
-        .single();
+      // 原 `.single()` 且不看 error:0 列 / 多列 / courseId 格式錯(22P02)都當「沒買」→ 錯誤一律當 null(規範 §4.2 ①)
+      let userCourse: { user_course_id: number; is_active: boolean | null; access_expires_at: string | null } | null = null;
+      try {
+        userCourse = await db.maybeOne(
+          `SELECT user_course_id, is_active, access_expires_at
+             FROM user_courses
+            WHERE user_id = $1 AND course_id = $2`,
+          [userId, courseId],
+        );
+      } catch {
+        userCourse = null;
+      }
 
       if (!userCourse) {
         res.json({ hasAccess: false });
@@ -140,15 +147,16 @@ router.get(
         return;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("users")
-        .select(
-          "user_id, username, email, display_name, phone_number, avatar_url, avatar_base64, created_at",
-        )
-        .eq("user_id", userId)
-        .single();
+      // 原 `.single()` + `if (error || !data) → 404`:0 列與壞輸入都是 404
+      const data = await badInputAsNull(
+        db.maybeOne(
+          `SELECT user_id, username, email, display_name, phone_number, avatar_url, avatar_base64, created_at
+             FROM users WHERE user_id = $1`,
+          [userId],
+        ),
+      );
 
-      if (error || !data) {
+      if (!data) {
         res.status(404).json({ error: "用戶不存在" });
         return;
       }
@@ -316,17 +324,18 @@ router.put(
         JSON.stringify(updateData),
       );
 
-      const { data, error } = await supabaseAdmin
-        .from("users")
-        .update(updateData)
-        .eq("user_id", userId)
-        .select(
-          "user_id, username, email, display_name, phone_number, avatar_url",
-        )
-        .maybeSingle();
-
-      if (error) {
-        console.error(`[User] Supabase update error:`, error);
+      // updateData 至少有 updated_at → set 不會是 null
+      const set = patchSet(updateData, PROFILE_PATCH_COLS, 2);
+      if (!set) throw new Error("沒有要更新的欄位"); // 不會發生(上面已檢查)
+      let data: Record<string, unknown> | null;
+      try {
+        data = await db.maybeOne(
+          `UPDATE users SET ${set.sql} WHERE user_id = $1
+           RETURNING user_id, username, email, display_name, phone_number, avatar_url`,
+          [userId, ...set.values],
+        );
+      } catch (error) {
+        console.error(`[User] DB update error:`, error);
         throw error;
       }
 
@@ -428,18 +437,16 @@ router.post(
       const avatarBase64 = `data:image/png;base64,${processedBuffer.toString("base64")}`;
 
       // 寫入 DB
-      const { data, error } = await supabaseAdmin
-        .from("users")
-        .update({
-          avatar_base64: avatarBase64,
-          avatar_url: avatarBase64,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("user_id", userId)
-        .select("user_id, avatar_url, avatar_base64")
-        .single();
-
-      if (error) {
+      // 原 `.single()`:0 列(使用者不存在)→ 錯誤 → 500
+      let data: { user_id: number; avatar_url: string | null; avatar_base64: string | null };
+      try {
+        data = await db.one(
+          `UPDATE users SET avatar_base64 = $2, avatar_url = $3, updated_at = $4
+            WHERE user_id = $1
+           RETURNING user_id, avatar_url, avatar_base64`,
+          [userId, avatarBase64, avatarBase64, new Date().toISOString()],
+        );
+      } catch (error) {
         console.error("更新頭像失敗:", error);
         throw error;
       }
@@ -473,16 +480,10 @@ router.delete(
         return;
       }
 
-      const { error } = await supabaseAdmin
-        .from("users")
-        .update({
-          avatar_base64: null,
-          avatar_url: null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("user_id", userId);
-
-      if (error) throw error;
+      await db.query(
+        `UPDATE users SET avatar_base64 = NULL, avatar_url = NULL, updated_at = $2 WHERE user_id = $1`,
+        [userId, new Date().toISOString()],
+      );
 
       console.log(`[User] 使用者 ${userId} 頭像已刪除`);
       res.json({ success: true });
