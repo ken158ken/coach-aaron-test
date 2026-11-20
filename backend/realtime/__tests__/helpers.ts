@@ -45,10 +45,8 @@ export async function startBackend(name: string, port: number, extraEnv: Record<
       JWT_SECRET: env.APP_JWT_SECRET,
       DATABASE_URL: env.CAND_URL,
       DB_APPLICATION_NAME: `rt-test-${name}`,
-      // chat.ts 仍 import config/supabase(Storage 尚未改寫,W6):給一組打不到的假值即可,本測試不碰 Storage
-      SUPABASE_URL: "http://127.0.0.1:9",
-      SUPABASE_ANON_KEY: "x",
-      SUPABASE_SERVICE_KEY: "x",
+      // env.ts 必填(W7):本測試不碰檔案,給一個拋棄式目錄即可
+      MEDIA_ROOT: join(OUT_DIR, `realtime-media-${name}`),
       FRONTEND_URL: "http://127.0.0.1:5173",
       INDEXNOW_DISABLED: "1",
       TZ: "Asia/Taipei",

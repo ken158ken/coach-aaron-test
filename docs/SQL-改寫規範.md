@@ -517,6 +517,7 @@ W6(檔案儲存)補的規則(`lib/media.ts`、`lib/fakeStorage.ts`、`lib/compar
 | KD-11 | 多步寫入改成交易:`notes.ts` 搬移頁面(本頁 + 子樹 ancestors)、刪頁(本頁 + 子樹);`feedback.ts` 建串(串 + 首則訊息)、刪整串(圖 / 訊息 / 串) | 逐條非交易:中途失敗留下半搬移的樹 / 空串;notes 子樹 > 300 頁時**本頁已搬、子樹沒動**就回 400 | `db.tx`:中途失敗整筆回滾;子樹過大 → 回滾後回 400(本頁不動) | ✅ G4(正常路徑相同;錯誤路徑靠審查) |
 | KD-12 | `routes/imageCron.ts` 孤兒掃描的引用集合(原 `collectSourceRefs`,P-21) | 每頁一條 `LIMIT 1000 OFFSET n`、**沒有 ORDER BY** → 掃描期間有刪除 / 更新時頁與頁之間位移、漏讀列 → 漏掉的引用 = **仍在使用的圖被當孤兒刪掉**(不可逆) | 每張來源表**單一查詢**一次讀完(同一快照,不會漏也不會重複);`LIMIT 10001`,超過 1 萬列照舊放棄整個掃描(安全閥) | ✅ W6(≤ 1000 列與舊程式相同,對照全過;超過一頁 + 掃描中刪列 → `storage/__tests__/cron.test.ts`,含舊分頁會漏讀的示範) |
 | KD-13 | `routes/chatCron.ts` 過期訊息清理(P-13) | 撈 1000 則(PostgREST 上限)只刪這些的圖檔,接著 `DELETE … WHERE expires_at < now` 刪**全部**過期列 → 超過 1000 則時其餘訊息的圖檔永遠留在磁碟(chat-images 不在 imageCron 範圍) | 每批「撈 1000 則(ORDER BY id)→ 刪檔 → 依 id 刪這批列」反覆到沒有為止(上限 200 批 / 次);`messagesDeleted` = 總則數 | ✅ W6(≤ 1000 則與舊程式相同;1500 則 → `storage/__tests__/cron.test.ts`) |
+| KD-14 | `api/cron.js`(`/api/cron`,每日 04:00 UTC) | 只為「Supabase 免費方案閒置暫停」存在:驗 CRON_SECRET → 查一筆 users → 回 `{ok,timestamp}` | **整支刪除**(連同 `vercel.json` 的排程、部署 adapter 的路由與 smoke 檢查);`/api/cron` 之後落到 backend → 404。其餘 3 支 cron(cleanup-chat / cleanup-images / smoke)是業務排程,保留 | ✅ W7(`api-js-compare` 檢查檔案已不存在) |
 
 **沒有登記 KD、但屬於「錯誤路徑變得更嚴格」的改善**(§4.2 ②,正常資料下對照看不出差別,不另編號):原本不看 error、但拿到 null 會出錯或只是偷懶的讀取改成 throw → 500(例如 chat 對話列表的最後訊息查詢);auth.ts 的 `.single()` + `if (error || !data)` 改用 `badInputAsNull`(資料庫連線錯誤 → 500,不再當成「查無此人」,§12.2)。
 **刻意照舊、沒有修的既有 bug** → `docs/既有問題清單.md`(那裡也列了上面 KD 的修法與風險)。
@@ -529,7 +530,7 @@ W6(檔案儲存)補的規則(`lib/media.ts`、`lib/fakeStorage.ts`、`lib/compar
 
 - **Storage**(`supabaseAdmin.storage.from(…)…`,約 22 處):**W6 已改成本機檔案**(`backend/storage/mediaStore.ts`,`docs/檔案儲存.md`),`check:db` 的 Storage 欄為 0。
 - **Realtime**(`supabaseAdmin.channel(…)`,2 處):**W5 已改成 `realtime/publish`**(SSE + LISTEN/NOTIFY,`docs/即時通訊.md`)。
-- `backend/config/supabase.ts`、`utils/env.ts` 的 SUPABASE_* 檢查、`package.json` 的 `@supabase/supabase-js`:W7 收尾時才拿掉。
+- `backend/config/supabase.ts`、`utils/env.ts` 的 SUPABASE_* 檢查、`package.json` 的 `@supabase/supabase-js`:**W7 已拿掉**(`scripts/check-no-supabase.mjs` 擋重新引入)。
 - 前端、Android App、部署(`~/aaron-coach`)。
 
 ---

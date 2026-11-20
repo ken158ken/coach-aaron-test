@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { importLegacy } from "../../__contract__/lib/apps.js";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "dev", "out", "storage-tests", "store");
 process.env.MEDIA_ROOT = ROOT;
@@ -143,7 +144,7 @@ test("符號連結逃逸:bucket 目錄 / 中間目錄 / 檔案本身是符號連
 });
 
 test("publicUrl:與 storage-js getPublicUrl 同一套 encodeURI(非 ASCII / 空白 / 括號 / # ?)", async () => {
-  const { StorageClient } = await import("@supabase/storage-js");
+  const { StorageClient } = await importLegacy<{ StorageClient: any }>("@supabase/storage-js"); // 舊套件只在基準版 node_modules(W7)
   const sb = new StorageClient("https://ref.supabase.co/storage/v1", {});
   for (const p of ["12/cover_1.webp", "temp/封面 (1).png", "a/b%20c.png", "x/#?.png", "日本語/ü.webp"]) {
     const legacy = sb.from("course-images").getPublicUrl(p).data.publicUrl;

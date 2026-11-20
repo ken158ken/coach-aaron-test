@@ -12,10 +12,9 @@ import { logger } from "./logger.js";
  * 環境變數介面
  */
 export interface EnvConfig {
-  // Supabase
-  SUPABASE_URL: string;
-  SUPABASE_ANON_KEY: string;
-  SUPABASE_SERVICE_KEY: string;
+  // 資料庫(純 PostgreSQL;aaron_app 角色)與檔案根目錄(plans/66 §A.7)
+  DATABASE_URL: string;
+  MEDIA_ROOT: string;
 
   // JWT
   JWT_SECRET: string;
@@ -55,9 +54,8 @@ export const validateEnv = (): EnvConfig => {
 
   // 必要的環境變數
   const required = {
-    SUPABASE_URL: process.env.SUPABASE_URL,
-    SUPABASE_ANON_KEY: process.env.SUPABASE_ANON_KEY,
-    SUPABASE_SERVICE_KEY: process.env.SUPABASE_SERVICE_KEY,
+    DATABASE_URL: process.env.DATABASE_URL,
+    MEDIA_ROOT: process.env.MEDIA_ROOT,
     JWT_SECRET: process.env.JWT_SECRET,
   };
 
@@ -68,9 +66,15 @@ export const validateEnv = (): EnvConfig => {
     }
   });
 
-  // URL 格式驗證
-  if (required.SUPABASE_URL && !isValidUrl(required.SUPABASE_URL)) {
-    errors.push(`❌ SUPABASE_URL 格式錯誤: ${required.SUPABASE_URL}`);
+  // 格式驗證(值本身含密碼 → 錯誤訊息不印值)
+  if (required.DATABASE_URL && !/^postgres(ql)?:\/\//.test(required.DATABASE_URL)) {
+    errors.push("❌ DATABASE_URL 格式錯誤(要 postgres://…)");
+  }
+  if (required.MEDIA_ROOT && !required.MEDIA_ROOT.startsWith("/")) {
+    errors.push(`❌ MEDIA_ROOT 必須是絕對路徑: ${required.MEDIA_ROOT}`);
+  }
+  if (process.env.PUBLIC_MEDIA_BASE && !isValidUrl(process.env.PUBLIC_MEDIA_BASE)) {
+    errors.push(`❌ PUBLIC_MEDIA_BASE 格式錯誤: ${process.env.PUBLIC_MEDIA_BASE}`);
   }
 
   if (process.env.FRONTEND_URL && !isValidUrl(process.env.FRONTEND_URL)) {
@@ -91,9 +95,8 @@ export const validateEnv = (): EnvConfig => {
 
   // 返回型別安全的環境變數
   const config: EnvConfig = {
-    SUPABASE_URL: required.SUPABASE_URL!,
-    SUPABASE_ANON_KEY: required.SUPABASE_ANON_KEY!,
-    SUPABASE_SERVICE_KEY: required.SUPABASE_SERVICE_KEY!,
+    DATABASE_URL: required.DATABASE_URL!,
+    MEDIA_ROOT: required.MEDIA_ROOT!,
     JWT_SECRET: required.JWT_SECRET!,
     PORT: parseInt(process.env.PORT || "5000", 10),
     NODE_ENV: (process.env.NODE_ENV as EnvConfig["NODE_ENV"]) || "development",
@@ -111,7 +114,7 @@ export const validateEnv = (): EnvConfig => {
   logger.info("✅ 環境變數驗證通過", {
     port: config.PORT,
     environment: config.NODE_ENV,
-    hasSupabase: !!config.SUPABASE_URL,
+    mediaRoot: config.MEDIA_ROOT,
     oauth: {
       google: hasGoogle ? "已設定" : "未設定",
       line: hasLine ? "已設定" : "未設定",

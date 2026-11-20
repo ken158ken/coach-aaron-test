@@ -1679,7 +1679,7 @@ const zhTW = {
       reorderFailed: "排序失敗",
       /** 040_notebook_sort.sql 未貼時（後端回 503），順序已還原 */
       reorderMigration:
-        "尚未執行 040 migration，筆記本順序無法儲存（已還原）。請先到 Supabase Dashboard 貼上 040_notebook_sort.sql。",
+        "資料庫尚未套用筆記本排序的 schema migration，順序無法儲存（已還原）。請先套用最新的 schema migration。",
       transferTo: "轉移給…",
       transferPick: "選擇要接手這本筆記本的會員：",
       transferNoTarget: "目前沒有其他建立過筆記本的會員可以轉移。",
@@ -3343,7 +3343,7 @@ const en: AdminExtraTranslations = {
       renameFailed: "Rename failed",
       reorderFailed: "Reordering failed",
       reorderMigration:
-        "The 040 migration hasn't been run, so notebook order can't be saved (order restored). Paste 040_notebook_sort.sql in the Supabase dashboard first.",
+        "The notebook-sort schema migration hasn't been applied, so order can't be saved (order restored). Apply the latest schema migration first.",
       transferTo: "Hand over to…",
       transferPick: "Choose the client who takes this notebook over:",
       transferNoTarget: "No other client with notebooks to hand this over to.",

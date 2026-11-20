@@ -31,7 +31,12 @@ const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** 新格式:本站 /media/ 底下的自管 bucket(絕對網址) */
 const MEDIA_PUBLIC_PATTERN = new RegExp(`^${escapeRe(SITE_ORIGIN)}/media/${OWN_BUCKETS}/.+`, "i");
 
-/** 舊格式(過渡期):Supabase Storage 公開物件網址。資料庫內容切換日改寫完、確認 0 殘留後可刪 */
+/**
+ * 舊格式(過渡期):Supabase Storage 公開物件網址。
+ * 何時可刪:切換日 `cutover.sh` 的 residual 步驟確認資料庫 0 個 supabase.co、`media-import check` 0 缺之後,
+ * 這個正規式就不會再命中任何資料庫內容 → 下一次前端改版時刪掉(連同 backend/utils/imageUrl.ts 的 LEGACY_STORAGE_PUBLIC_BASE)。
+ * 最晚在 Supabase 專案刪除(切換後約 30 天,plans/66 §C.3)時一併刪。
+ */
 const LEGACY_SUPABASE_PUBLIC_PATTERN = new RegExp(
   `^https://[a-z0-9-]+\\.supabase\\.co/storage/v1/object/public/${OWN_BUCKETS}/.+`,
   "i",

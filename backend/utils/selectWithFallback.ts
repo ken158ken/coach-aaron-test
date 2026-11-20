@@ -42,8 +42,8 @@ export function isMissingSchema(err: unknown): boolean {
   return isUndefinedColumn(err) || isUndefinedTable(err);
 }
 
-/** supabase-js 查詢結果的最小形狀 */
-export interface SupabaseSelectResult<T> {
+/** 查詢結果的最小形狀(沿用舊 supabase-js 的 { data, error },呼叫端不必改) */
+export interface SelectResult<T> {
   data: T | null;
   error: { code?: string; message?: string } | null;
   count?: number | null;
@@ -77,16 +77,16 @@ export function fillMissingFields<T>(
  *
  * @param fullColumns   含新欄位的 select 字串
  * @param legacyColumns migration 貼之前一定存在的 select 字串
- * @param run           實際執行查詢（傳入 columns，回 supabase 查詢結果）
+ * @param run           實際執行查詢（傳入 columns，回 { data, error }）
  * @param nullFields    fallback 時要補成 null 的欄位名
  * @returns 查詢結果 + `degraded`（true = 走了 fallback，代表 SQL 還沒貼）
  */
 export async function selectWithFallback<T>(params: {
   fullColumns: string;
   legacyColumns: string;
-  run: (columns: string) => PromiseLike<SupabaseSelectResult<T>>;
+  run: (columns: string) => PromiseLike<SelectResult<T>>;
   nullFields: readonly string[];
-}): Promise<SupabaseSelectResult<T> & { degraded: boolean }> {
+}): Promise<SelectResult<T> & { degraded: boolean }> {
   const { fullColumns, legacyColumns, run, nullFields } = params;
 
   let result = await run(fullColumns);

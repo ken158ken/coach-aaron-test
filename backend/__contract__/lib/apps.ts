@@ -5,7 +5,7 @@
  * 兩邊同一組 JWT_SECRET / CRON_SECRET / 假的第三方設定,並以 no-egress 擋掉所有對外連線。
  */
 import { spawn, type ChildProcess, execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, openSync, symlinkSync, lstatSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, lstatSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_DIR, DEV_DIR, devEnv } from "./devenv.js";
 import { CONTRACT_SUPABASE_HOST, OLD_SUPABASE_URL, MEDIA_ROOTS } from "./media.js";
@@ -23,10 +23,17 @@ export function ensureBaseline(): string {
   } else {
     execFileSync("git", ["-C", BASELINE_DIR, "checkout", "--detach", "-q", ref], { stdio: "ignore" });
   }
-  // 依賴沿用目前 backend/node_modules(基準版的套件是它的子集;@supabase/supabase-js 兩邊都有)
-  const nm = join(BASELINE_DIR, "backend", "node_modules");
-  if (!existsSync(nm)) {
-    try { lstatSync(nm); } catch { symlinkSync(join(REPO_DIR, "backend", "node_modules"), nm, "dir"); }
+  // 基準版有自己的 node_modules(依它自己的 package-lock 安裝):W7 之後 backend 已沒有 @supabase/supabase-js,
+  // 舊程式(標準答案端)與對照工具需要的 supabase-js 只存在這裡(dev/.baseline 不進 git、不進部署映像)。
+  // 舊做法(符號連結到 backend/node_modules)遇到就換掉。
+  const bdir = join(BASELINE_DIR, "backend");
+  const nm = join(bdir, "node_modules");
+  let isLink = false;
+  try { isLink = lstatSync(nm).isSymbolicLink(); } catch { /* 不存在 */ }
+  if (isLink) unlinkSync(nm);
+  if (!existsSync(join(nm, "@supabase", "supabase-js"))) {
+    console.log("  (第一次:安裝基準版的依賴 npm ci → dev/.baseline/backend/node_modules)");
+    execFileSync("npm", ["ci", "--no-audit", "--no-fund", "--ignore-scripts"], { cwd: bdir, stdio: "ignore" });
   }
   return ref;
 }
@@ -55,8 +62,6 @@ function commonEnv(): NodeJS.ProcessEnv {
     COACH_EMAIL: process.env.CONTRACT_COACH_EMAIL || "coach.aaron@example.test",
     DEVELOPER_EMAIL: process.env.CONTRACT_DEVELOPER_EMAIL || "admin.dev@example.test",
     INDEXNOW_DISABLED: "1",
-    SUPABASE_ANON_KEY: env.ANON_KEY,
-    SUPABASE_SERVICE_KEY: env.SERVICE_KEY,
     TZ: "Asia/Taipei", // 刻意不是 UTC:確保兩邊都不依賴容器時區(舊程式在 Vercel 是 UTC,這裡壓力測試)
   };
 }
@@ -74,10 +79,10 @@ export async function startApp(name: "old" | "new", port: number, gatewayPort: n
       ...commonEnv(),
       PORT: String(port),
       // OLD:SUPABASE_URL 用「像雲端的」網址(公開網址形狀 = 正式環境舊網址),no-egress 的主機別名導到本機假閘道。
-      // NEW:SUPABASE_URL 仍指向閘道(只剩 Realtime 用);檔案走 MEDIA_ROOT(拋棄式目錄,lib/media.ts)。
+      // NEW:沒有任何 SUPABASE_*(W7:確認 NEW 不再依賴);檔案走 MEDIA_ROOT(拋棄式目錄,lib/media.ts)、即時事件走 PG NOTIFY。
       ...(name === "old"
-        ? { SUPABASE_URL: OLD_SUPABASE_URL, CONTRACT_HOST_ALIAS: `${CONTRACT_SUPABASE_HOST}=127.0.0.1:${gatewayPort}` }
-        : { SUPABASE_URL: `http://127.0.0.1:${gatewayPort}`, DATABASE_URL: env.CAND_URL, DB_APPLICATION_NAME: "contract-new", MEDIA_ROOT: MEDIA_ROOTS.new }),
+        ? { SUPABASE_URL: OLD_SUPABASE_URL, SUPABASE_ANON_KEY: env.ANON_KEY, SUPABASE_SERVICE_KEY: env.SERVICE_KEY, CONTRACT_HOST_ALIAS: `${CONTRACT_SUPABASE_HOST}=127.0.0.1:${gatewayPort}` }
+        : { DATABASE_URL: env.CAND_URL, DB_APPLICATION_NAME: "contract-new", MEDIA_ROOT: MEDIA_ROOTS.new }),
     },
     stdio: ["ignore", log, log],
   });
@@ -102,4 +107,16 @@ export async function stopApp(a: AppProc): Promise<void> {
     const t = setTimeout(() => { a.proc.kill("SIGKILL"); ok(); }, 5000);
     a.proc.once("exit", () => { clearTimeout(t); ok(); });
   });
+}
+
+/**
+ * 從基準版的 node_modules 載入舊套件(@supabase/postgrest-js、@supabase/storage-js…):
+ * 正式程式已沒有任何 @supabase 相依(W7),只有對照工具 / 測試要拿舊版當標準答案時用。
+ */
+export async function importLegacy<T = Record<string, unknown>>(spec: string): Promise<T> {
+  ensureBaseline();
+  const { createRequire } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+  const req = createRequire(join(BASELINE_DIR, "backend", "package.json"));
+  return (await import(pathToFileURL(req.resolve(spec)).href)) as T;
 }

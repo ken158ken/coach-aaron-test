@@ -67,7 +67,7 @@ const NotesHome: React.FC = () => {
     );
   }
 
-  /* 039_client_notes.sql 尚未貼進 Supabase —— 這不是錯誤，是「還沒開通」 */
+  /* 筆記本的資料表尚未建立(schema migration 未套用)—— 這不是錯誤，是「還沒開通」 */
   if (unavailable) {
     return (
       <div

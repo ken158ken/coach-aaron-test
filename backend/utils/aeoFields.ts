@@ -62,7 +62,7 @@ export const ARTICLE_LIST_COLUMNS = `${ARTICLE_LIST_LEGACY_COLUMNS},
 
 /** 請業主貼 SQL 的統一提示（寫入端 503 用） */
 export const AEO_MIGRATION_HINT =
-  "AEO 答案區塊欄位尚未建立，請先在 Supabase Dashboard SQL Editor 執行 database/migrations/041_aeo_answer_blocks.sql";
+  "AEO 答案區塊欄位尚未建立，請先套用最新的 schema migration（database/migrations-pg，見 docs/schema-migration.md）";
 
 /** 長度上限（契約值，前後端一致） */
 export const AEO_LIMITS = {

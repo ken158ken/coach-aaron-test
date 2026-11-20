@@ -124,7 +124,7 @@ function isMissingTable(err: unknown): boolean {
 
 function missingTableRes(res: Response): void {
   res.status(503).json({
-    error: "筆記本資料表或欄位尚未同步，請在 Supabase Dashboard 執行 database/migrations 內最新的 039/040 SQL",
+    error: "筆記本資料表或欄位尚未同步，請套用最新的 schema migration（database/migrations-pg，見 docs/schema-migration.md）",
   });
 }
 

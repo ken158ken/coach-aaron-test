@@ -12,7 +12,7 @@
  *    metadata（標題／icon／分類／排序）是 last-write-wins，不動 version ——
  *    否則對方改個標題就會讓這邊的自動儲存誤撞 409。
  *
- * ⚠️ 039_client_notes.sql 尚未貼進 Supabase 時，所有端點回 503（後端刻意給的
+ * ⚠️ 筆記本資料表尚未建立(schema migration 未套用)時，所有端點回 503（後端刻意給的
  *    明確訊息），呼叫端用 `isNotesUnavailable()` 判斷並顯示「尚未啟用」畫面，
  *    而不是把 503 當成一般錯誤閃紅字。
  */

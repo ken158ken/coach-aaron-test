@@ -5,7 +5,7 @@
  * 後端只記「站內路徑 + referrer 的 host + 來源分類 + 語言」。
  *
  * 隱私：**不設 cookie、不存 IP、不存 User-Agent、不存 referrer 的路徑/查詢字串**，
- * 也不做跨站追蹤 —— 所以沒有個資（見 database/migrations/041 檔頭與隱私權政策）。
+ * 也不做跨站追蹤 —— 所以沒有個資（見 database/archive-supabase/migrations/041 檔頭與隱私權政策）。
  *
  * `GET /api/admin/traffic/summary`（requireAdmin）：彙總最近 N 天（≤ 90）。
  * PostgREST 不做 group by，所以撈回 rows 在 Node 彙總（有分頁與硬上限）。

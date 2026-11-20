@@ -5,7 +5,7 @@
  * @description
  * 一個欄位、兩種來源：
  *   「上傳圖片」 → 拖放或點選 → POST /api/uploads/{entity}/{entityKey ?? temp}
- *                  → 後端 sharp 壓成 WebP 存進 Supabase Storage → 回傳 public URL
+ *                  → 後端 sharp 壓成 WebP 存進自家檔案儲存(/media/)→ 回傳 public URL
  *   「Cloudinary 網址」 → 貼現成網址，即時驗證帳號前綴
  *
  * 兩種來源產生的值都是一個字串 URL，透過 `onChange(url)` 交還給呼叫端；

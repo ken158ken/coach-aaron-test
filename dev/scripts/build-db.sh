@@ -73,6 +73,14 @@ echo "== cand:自家檔案網址改寫(backend/scripts/media-url-rewrite.ts)"
 ( cd "$REPO_DIR/backend" && DATABASE_URL="postgres://postgres:${PG_SUPERUSER_PASSWORD}@127.0.0.1:${PG_PORT}/cand" \
     node --import tsx scripts/media-url-rewrite.ts --ref contractref --to https://aaron-coach.example.test/media/ --apply \
     | sed -n '1p' | sed 's/^/  /' ) || { echo "✗ 網址改寫失敗(或改寫後仍有 supabase.co 殘留)"; exit 1; }
+# cand = 正式架構:結構變更走 schema migration(backend/db/migrate.ts;= 切換日「匯入 → baseline 登記 → up」)。
+# oracle 不套用(= 雲端原狀;修既有問題的結構變更在對照測試裡是刻意差異)。
+echo "== cand:schema migration(baseline 登記 + 套用 database/migrations-pg/0001…)"
+( cd "$REPO_DIR/backend" && export DATABASE_URL="postgres://postgres:${PG_SUPERUSER_PASSWORD}@127.0.0.1:${PG_PORT}/cand" \
+    && node --import tsx db/migrate.ts baseline --allow-role postgres | grep -v '^migration 目錄' | sed 's/^/  /' \
+    && node --import tsx db/migrate.ts up --allow-role postgres | grep -v '^migration 目錄' | sed 's/^/  /' ) || { echo "✗ schema migration 失敗(cand 結構與 0000_baseline 不同?bash dev/scripts/make-baseline.sh --check)"; exit 1; }
+psql_db cand -c "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO aaron_app_dev" \
+             -c "GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO aaron_app_dev" >/dev/null
 psql_db cand -c "SELECT _dev.take_snapshot()" >/dev/null
 
 "${COMPOSE[@]}" up -d postgrest postgrest-cand >/dev/null 2>&1

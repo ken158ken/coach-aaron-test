@@ -1,11 +1,12 @@
 /**
- * api/*.js(sitemap / llms / cron)改寫前後輸出比對。對照 runner 只打 Express 路由,打不到這三支,所以另寫。
+ * api/*.js(sitemap / llms)改寫前後輸出比對。對照 runner 只打 Express 路由,打不到這兩支,所以另寫。
+ * (api/cron.js 只為「防 Supabase 閒置暫停」存在,W7 整支刪除 = 刻意差異 KD-14,不再比對;NEW 的檔案不存在由下面檢查。)
  *
  *   OLD = dev/.baseline/api/*.js(改寫前,直打 PostgREST)→ 假閘道(/rest/v1 → PostgREST)→ oracle
  *   NEW = 工作目錄 api/*.js(改寫後)→ 動態 import ../backend/dist/db/index.js → cand
  *
  * 兩邊同一份資料(先 _dev.reset()),同一組 SITE_URL / CRON_SECRET。每個情境比:HTTP 狀態碼、
- * content-type / cache-control 標頭、本體逐位元組(cron 的 timestamp 例外:執行當下時間,遮掉再比)。
+ * content-type / cache-control 標頭、本體逐位元組。
  * 情境裡的資料變動(UPDATE / 改欄位名)兩邊都做,做完還原。
  *
  * 用法(在 backend/):
@@ -17,6 +18,7 @@
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
+import { existsSync } from "node:fs";
 import { devEnv, REPO_DIR } from "../lib/devenv.js";
 import { sides, type DbSide } from "../lib/dbstate.js";
 import { Gateway } from "../lib/gateway.js";
@@ -55,8 +57,7 @@ function useEnv(which: "old" | "new"): void {
   Object.assign(process.env, which === "old" ? OLD_ENV : NEW_ENV);
 }
 
-const mask = (o: Out, file: string): Out =>
-  file === "cron" ? { ...o, body: o.body.replace(/"timestamp":"[^"]*"/, '"timestamp":"‹now›"') } : o;
+const mask = (o: Out, _file: string): Out => o;
 
 interface Scenario {
   name: string;
@@ -65,16 +66,13 @@ interface Scenario {
   undo?: string[];
   /** 有 DDL → 通知 PostgREST 重新載入 schema cache */
   ddl?: boolean;
-  calls: Array<{ file: "sitemap" | "llms" | "cron"; url: string; headers?: Record<string, string> }>;
+  calls: Array<{ file: "sitemap" | "llms"; url: string; headers?: Record<string, string> }>;
 }
 
 const ALL_CALLS: Scenario["calls"] = [
   { file: "sitemap", url: "/sitemap.xml" },
   { file: "llms", url: "/llms.txt" },
   { file: "llms", url: "/llms-full.txt" },
-  { file: "cron", url: "/api/cron", headers: { authorization: `Bearer ${CRON_SECRET}` } },
-  { file: "cron", url: "/api/cron", headers: { authorization: "Bearer wrong" } },
-  { file: "cron", url: "/api/cron" },
 ];
 
 const SCENARIOS: Scenario[] = [
@@ -131,9 +129,11 @@ async function main(): Promise<void> {
   const req = createRequire(import.meta.url);
   const load = (dir: string, file: string): Handler => req(join(dir, "api", `${file}.js`));
   const handlers = {
-    old: { sitemap: load(BASELINE_DIR, "sitemap"), llms: load(BASELINE_DIR, "llms"), cron: load(BASELINE_DIR, "cron") },
-    new: { sitemap: load(REPO_DIR, "sitemap"), llms: load(REPO_DIR, "llms"), cron: load(REPO_DIR, "cron") },
+    old: { sitemap: load(BASELINE_DIR, "sitemap"), llms: load(BASELINE_DIR, "llms") },
+    new: { sitemap: load(REPO_DIR, "sitemap"), llms: load(REPO_DIR, "llms") },
   };
+  // KD-14:防暫停 cron 已移除(W7)
+  if (existsSync(join(REPO_DIR, "api", "cron.js"))) throw new Error("api/cron.js 應已移除(KD-14:只為防 Supabase 閒置暫停存在)");
 
   const { oracle, cand } = sides();
   const gw = new Gateway("old", env.PGRST_URL, GW_PORT);

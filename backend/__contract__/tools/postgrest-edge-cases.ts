@@ -5,7 +5,9 @@
  */
 import { devEnv } from "../lib/devenv.js";
 const env = devEnv();
-import { PostgrestClient } from "@supabase/postgrest-js";
+import { importLegacy } from "../lib/apps.js";
+// 舊套件只在基準版 node_modules(W7 起 backend 沒有 @supabase 相依)
+const { PostgrestClient } = await importLegacy<{ PostgrestClient: any }>("@supabase/postgrest-js");
 const pg = new PostgrestClient(env.PGRST_URL, { headers: { Authorization: `Bearer ${env.SERVICE_KEY}`, apikey: env.SERVICE_KEY } });
 const show = (l: string, r: any) => console.log(l, JSON.stringify({ status: r.status, data: r.data, error: r.error, count: r.count }).slice(0, 400));
 show("empty patch single", await pg.from("marquee_items").update({}).eq("id", 1).select().single());

@@ -133,7 +133,7 @@ const MemberCenter: React.FC = () => {
         const respData = axiosErr?.response?.data;
         const detail = respData?.detail;
         const serverMsg = respData?.error;
-        // 完整日誌（含 Supabase 錯誤碼、hint）以便追蹤
+        // 完整日誌（含資料庫錯誤碼）以便追蹤
         logger.error("更新個人資料失敗", {
           error: serverMsg,
           detail,

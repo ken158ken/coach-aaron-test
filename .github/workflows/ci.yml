@@ -29,6 +29,9 @@ jobs:
             backend/package-lock.json
             frontend/package-lock.json
 
+      - name: Supabase 不得重新引入（plans/66 方案 A：純 PostgreSQL）
+        run: node scripts/check-no-supabase.mjs --self-test && node scripts/check-no-supabase.mjs
+
       - name: 安裝依賴（backend）
         working-directory: backend
         run: npm ci

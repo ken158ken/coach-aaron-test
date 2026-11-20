@@ -1463,7 +1463,7 @@ const zhTW: MemberExtraTranslations = {
     retry: "重試",
     unavailableTitle: "筆記本尚未啟用",
     unavailableBody:
-      "資料表還沒建立。請先到 Supabase Dashboard 執行 database/migrations/039_client_notes.sql，再回來重新整理。",
+      "資料表還沒建立。請先套用最新的 schema migration，再回來重新整理。",
     listEmptyOwner: "還沒有任何筆記本，按右上角「建立筆記本」開始。",
     listEmptyClient: "教練還沒為你建立筆記本。",
     cardCourse: "課程",
@@ -2242,7 +2242,7 @@ const en: MemberExtraTranslations = {
     retry: "Retry",
     unavailableTitle: "Notebooks aren't set up yet",
     unavailableBody:
-      "The tables don't exist yet. Run database/migrations/039_client_notes.sql in the Supabase Dashboard, then reload this page.",
+      "The tables don't exist yet. Apply the latest schema migration, then reload this page.",
     listEmptyOwner: "No notebooks yet — hit \"New notebook\" to create the first one.",
     listEmptyClient: "Your coach hasn't set up a notebook for you yet.",
     cardCourse: "Course",

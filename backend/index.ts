@@ -1,6 +1,6 @@
 /**
  * Coach Aaron Backend Server
- * Express + TypeScript + Supabase
+ * Express + TypeScript + PostgreSQL(純 PG;plans/66)
  *
  * @module index
  */
@@ -173,7 +173,6 @@ if (!process.env.VERCEL) {
     logger.info("🚀 伺服器啟動成功", {
       port: PORT,
       environment: env.NODE_ENV,
-      supabaseUrl: env.SUPABASE_URL,
       corsOrigins: allowedOrigins,
     });
   });
