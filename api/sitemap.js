@@ -12,12 +12,15 @@
  *   的使用體驗衝突，也會快速消耗 Vercel 建置額度。動態產生 + 邊緣快取
  *   （s-maxage=3600）可兼顧即時性與效能：Google 一天抓不到幾次，成本可忽略。
  *
- *   直接打 Supabase REST API（PostgREST）而不經過 backend Express app，
- *   是為了讓本函式維持零 npm 依賴、冷啟動最快、且與後端部署解耦。
+ *   資料庫存取:純 PostgreSQL(pure-pg 改寫)。不經過 backend Express app,但共用 backend 的
+ *   db 模組(連線池 + 參數化 SQL),以動態 import 載入編譯後的 ESM(本檔是 CommonJS)。
+ *
+ *   ⚠️ 載入路徑假設(規劃書 W7 待確認):`../backend/dist/db/index.js`,與 api/server.js 載入
+ *   `../backend/dist/index.js` 同一個前提——部署映像內 api/ 與 backend/dist/ 維持 repo 的相對位置、
+ *   backend 已 `npm run build`、且 backend/node_modules(pg)可被 dist 解析到。
  *
  * 環境變數：
- *   SUPABASE_URL          — 必要
- *   SUPABASE_SERVICE_KEY  — 必要（繞過 RLS，只讀取已發布內容）
+ *   DATABASE_URL          — 必要(db 模組讀;未設定時查詢失敗 → 只輸出靜態頁,同舊行為「缺設定 → 空陣列」)
  *   SITE_URL              — 選用；未設定時依 Vercel 系統變數推導（見 resolveSiteUrl）
  */
 
@@ -50,33 +53,31 @@ function resolveSiteUrl() {
   return "http://localhost:5173";
 }
 
-/**
- * 查詢 Supabase REST API
- *
- * @param {string} path - PostgREST 查詢路徑，例如 "articles?select=..."
- * @returns {Promise<Array<Record<string, unknown>>>} 查詢結果；失敗時回傳空陣列
- */
-async function query(path) {
-  const baseUrl = process.env.SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_KEY;
-  if (!baseUrl || !key) return [];
-
-  try {
-    const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/rest/v1/${path}`, {
-      headers: {
-        apikey: key,
-        Authorization: `Bearer ${key}`,
-        Accept: "application/json",
-      },
+/** db 模組(ESM)只載入一次 */
+let dbModulePromise = null;
+function loadDb() {
+  if (!dbModulePromise) {
+    dbModulePromise = import("../backend/dist/db/index.js").catch((err) => {
+      dbModulePromise = null; // 下次請求再試
+      throw err;
     });
-    if (!res.ok) {
-      console.error(`sitemap: Supabase ${res.status} for ${path}`);
-      return [];
-    }
-    const json = await res.json();
-    return Array.isArray(json) ? json : [];
+  }
+  return dbModulePromise;
+}
+
+/**
+ * 跑一條唯讀 SQL
+ *
+ * @param {string} label - log 用的名稱(表名)
+ * @param {string} sql   - 字面 SQL(無參數)
+ * @returns {Promise<Array<Record<string, unknown>>>} 查詢結果；失敗時回傳空陣列(同舊行為)
+ */
+async function selectRows(label, sql) {
+  try {
+    const { db } = await loadDb();
+    return await db.many(sql);
   } catch (err) {
-    console.error(`sitemap: query failed for ${path}:`, err.message);
+    console.error(`sitemap: query failed for ${label}:`, err.message);
     return [];
   }
 }
@@ -204,22 +205,32 @@ module.exports = async function handler(req, res) {
   const siteUrl = resolveSiteUrl();
 
   try {
+    // 原本沒有 order(PostgREST 回實體順序)→ 這裡也不加,輸出順序與舊版相同。
+    // 原本 PostgREST 最多回 1000 列;這四張表不在「會一直長」的清單 → 不截(KD-06)。
     const [articles, courses, lessons, landingPages] = await Promise.all([
-      query(
-        "articles?select=article_id,article_slug,article_category,updated_at,published_at" +
-          "&status=eq.published&deleted_at=is.null",
+      selectRows(
+        "articles",
+        `SELECT article_id, article_slug, article_category, updated_at, published_at
+           FROM articles
+          WHERE status = 'published' AND deleted_at IS NULL`,
       ),
-      query(
-        "courses?select=course_id,updated_at,created_at" +
-          "&status=eq.published&deleted_at=is.null",
+      selectRows(
+        "courses",
+        `SELECT course_id, updated_at, created_at
+           FROM courses
+          WHERE status = 'published' AND deleted_at IS NULL`,
       ),
-      query(
-        "lesson_videos?select=id,updated_at,created_at" +
-          "&is_published=eq.true&deleted_at=is.null",
+      selectRows(
+        "lesson_videos",
+        `SELECT id, updated_at, created_at
+           FROM lesson_videos
+          WHERE is_published = true AND deleted_at IS NULL`,
       ),
-      query(
-        "lp_projects?select=custom_slug,updated_at,published_at" +
-          "&status=eq.published&custom_slug=not.is.null",
+      selectRows(
+        "lp_projects",
+        `SELECT custom_slug, updated_at, published_at
+           FROM lp_projects
+          WHERE status = 'published' AND custom_slug IS NOT NULL`,
       ),
     ]);
 

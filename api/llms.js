@@ -21,11 +21,12 @@
  *
  *   與 api/sitemap.js 相同的理由採「動態產生 + 邊緣快取（s-maxage=3600）」：
  *   內容由後台 CMS 即時管理，不應該每新增一篇文章就得重新部署。
- *   同樣直打 Supabase REST（PostgREST）以維持零 npm 依賴、冷啟動最快。
+ *
+ *   資料庫存取:純 PostgreSQL(pure-pg 改寫),與 api/sitemap.js 相同——動態 import
+ *   backend 編譯後的 db 模組 `../backend/dist/db/index.js`(載入路徑假設見 sitemap.js 檔頭,W7 待確認)。
  *
  * 環境變數：
- *   SUPABASE_URL          — 必要
- *   SUPABASE_SERVICE_KEY  — 必要（繞過 RLS，只讀取已發布內容）
+ *   DATABASE_URL          — 必要(db 模組讀)
  *   SITE_URL              — 選用；未設定時依 Vercel 系統變數推導（見 resolveSiteUrl）
  */
 
@@ -68,75 +69,78 @@ function resolveSiteUrl() {
   return "http://localhost:5173";
 }
 
-/**
- * 查詢 Supabase REST API（PostgREST）
- *
- * 與 sitemap.js 的 query() 不同之處：本函式必須把「欄位不存在」的錯誤回報給
- * 呼叫端（而非一律回空陣列），queryWithFallback() 才能自動降級重試。
- *
- * @param {string} path - PostgREST 查詢路徑，例如 "articles?select=..."
- * @returns {Promise<{rows: Array<Record<string, unknown>>, missingColumn: boolean}>}
- */
-async function query(path) {
-  const baseUrl = process.env.SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_KEY;
-  if (!baseUrl || !key) return { rows: [], missingColumn: false };
-
-  try {
-    const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/rest/v1/${path}`, {
-      headers: {
-        apikey: key,
-        Authorization: `Bearer ${key}`,
-        Accept: "application/json",
-      },
+/** db 模組(ESM)只載入一次 */
+let dbModulePromise = null;
+function loadDb() {
+  if (!dbModulePromise) {
+    dbModulePromise = import("../backend/dist/db/index.js").catch((err) => {
+      dbModulePromise = null; // 下次請求再試
+      throw err;
     });
-    if (!res.ok) {
-      const body = await res.text();
-      // PostgREST 的「欄位不存在」是 42703（表不存在才是 42P01）——
-      // 這個區別踩過坑：migration 041 還沒貼進正式站時，select 新欄位會回 42703，
-      // 若只比對 42P01 就會整個查詢失敗、llms.txt 變空殼。
-      const missingColumn = /42703/.test(body);
-      if (!missingColumn) {
-        console.error(`llms: Supabase ${res.status} for ${path}: ${body}`);
-      }
-      return { rows: [], missingColumn };
-    }
-    const json = await res.json();
-    return { rows: Array.isArray(json) ? json : [], missingColumn: false };
-  } catch (err) {
-    console.error(`llms: query failed for ${path}:`, err.message);
-    return { rows: [], missingColumn: false };
   }
+  return dbModulePromise;
 }
+
+/** 動態欄位清單的白名單(sqlIdentList):每張表的 base + optional 欄位 */
+const COURSE_BASE_COLUMNS = ["course_id", "course_title", "course_description", "course_category", "updated_at"];
+const ARTICLE_BASE_COLUMNS = [
+  "article_id",
+  "article_slug",
+  "article_title",
+  "article_description",
+  "article_category",
+  "published_at",
+  "updated_at",
+];
+/** migration 041 的 AEO 欄位(可能不存在) */
+const AEO_OPTIONAL_COLUMNS = ["answer_summary", "key_points", "faq"];
+const COURSE_COLUMNS = [...COURSE_BASE_COLUMNS, ...AEO_OPTIONAL_COLUMNS];
+const ARTICLE_COLUMNS = [...ARTICLE_BASE_COLUMNS, ...AEO_OPTIONAL_COLUMNS];
 
 /**
  * 查詢一張表，並在「選用欄位尚不存在」時自動改用不含該欄位的查詢
  *
- * 用途：AEO 欄位（answer_summary / key_points / faq）由 migration 041 新增，
- * 而 migration 必須由業主手動貼進 Supabase Dashboard 執行（PostgREST 不能跑 DDL）。
- * 在那之前正式站沒有這些欄位，若不降級，整份 llms.txt 會因 400 而空白。
+ * 用途：AEO 欄位（answer_summary / key_points / faq）由 migration 041 新增；
+ * 在 migration 套用之前沒有這些欄位，若不降級，整份 llms.txt 會因錯誤而空白。
+ * 「欄位不存在」是 42703（表不存在才是 42P01）—— 只有 42703 才降級，其餘錯誤 → 空陣列（同舊行為）。
  *
- * @param {string} table - 表名
- * @param {{ base: string[], optional: string[], filter: string }} spec
+ * @param {string} table - 表名(只用於 log)
+ * @param {{ base: string[], optional: string[], run: (db: any, columns: string[]) => Promise<Array<Record<string, unknown>>> }} spec
  *   base     — 一定存在的欄位
  *   optional — 可能不存在的欄位（migration 041）
- *   filter   — PostgREST 的其餘查詢字串（不含開頭的 &），例如 "status=eq.published&limit=10"
+ *   run      — 以指定欄位跑查詢(SQL 字面寫在呼叫處,欄位經 sqlIdentList 白名單)
  * @returns {Promise<{rows: Array<Record<string, unknown>>, degraded: boolean}>}
  *   degraded=true 表示這次是降級查詢（AEO 欄位全缺）
  */
-async function queryWithFallback(table, spec) {
-  const { base, optional, filter } = spec;
-  const build = (fields) => `${table}?select=${fields.join(",")}&${filter}`;
+async function selectWithFallback(table, spec) {
+  const { base, optional, run } = spec;
+  let mod;
+  try {
+    mod = await loadDb();
+  } catch (err) {
+    console.error(`llms: db 模組載入失敗(${table}):`, err.message);
+    return { rows: [], degraded: false };
+  }
 
   if (optional.length > 0) {
-    const full = await query(build([...base, ...optional]));
-    if (!full.missingColumn) return { rows: full.rows, degraded: false };
+    try {
+      return { rows: await run(mod, [...base, ...optional]), degraded: false };
+    } catch (err) {
+      if (!(err && err.code === "42703")) {
+        console.error(`llms: query failed for ${table}:`, err && err.message);
+        return { rows: [], degraded: false };
+      }
+    }
     console.warn(
       `llms: ${table} 缺少 AEO 欄位（migration 041 未套用），改用基本欄位查詢`,
     );
   }
-  const basic = await query(build(base));
-  return { rows: basic.rows, degraded: optional.length > 0 };
+  try {
+    return { rows: await run(mod, base), degraded: optional.length > 0 };
+  } catch (err) {
+    console.error(`llms: query failed for ${table}:`, err && err.message);
+    return { rows: [], degraded: optional.length > 0 };
+  }
 }
 
 /**
@@ -373,27 +377,31 @@ module.exports = async function handler(req, res) {
 
   try {
     const [courseResult, articleResult] = await Promise.all([
-      queryWithFallback("courses", {
-        base: ["course_id", "course_title", "course_description", "course_category", "updated_at"],
-        optional: ["answer_summary", "key_points", "faq"],
-        filter:
-          "status=eq.published&deleted_at=is.null" +
-          `&order=created_at.desc&limit=${COURSE_LIMIT}`,
+      selectWithFallback("courses", {
+        base: COURSE_BASE_COLUMNS,
+        optional: AEO_OPTIONAL_COLUMNS,
+        run: ({ db, sqlIdentList }, columns) =>
+          db.many(
+            `SELECT ${sqlIdentList(columns, COURSE_COLUMNS)}
+               FROM courses
+              WHERE status = 'published' AND deleted_at IS NULL
+              ORDER BY created_at DESC
+              LIMIT $1`,
+            [COURSE_LIMIT],
+          ),
       }),
-      queryWithFallback("articles", {
-        base: [
-          "article_id",
-          "article_slug",
-          "article_title",
-          "article_description",
-          "article_category",
-          "published_at",
-          "updated_at",
-        ],
-        optional: ["answer_summary", "key_points", "faq"],
-        filter:
-          "status=eq.published&deleted_at=is.null" +
-          `&order=published_at.desc&limit=${ARTICLE_LIMIT}`,
+      selectWithFallback("articles", {
+        base: ARTICLE_BASE_COLUMNS,
+        optional: AEO_OPTIONAL_COLUMNS,
+        run: ({ db, sqlIdentList }, columns) =>
+          db.many(
+            `SELECT ${sqlIdentList(columns, ARTICLE_COLUMNS)}
+               FROM articles
+              WHERE status = 'published' AND deleted_at IS NULL
+              ORDER BY published_at DESC
+              LIMIT $1`,
+            [ARTICLE_LIMIT],
+          ),
       }),
     ]);
 

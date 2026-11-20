@@ -20,7 +20,8 @@ import express, { Request, Response, Router } from "express";
 import rateLimit from "express-rate-limit";
 import multer from "multer";
 import sharp from "sharp";
-import { supabaseAdmin } from "../config/supabase.js";
+import { supabaseAdmin } from "../config/supabase.js"; // 只剩 Storage(lp-images)用;查詢一律走 db
+import { db, patchSet, rangeToLimit, likePattern, badInputAsNull } from "../db/index.js";
 import { authenticateToken, requireAdmin, optionalAuth } from "../middleware/auth.js";
 import { sanitizeId, sanitizeSearchQuery } from "../utils/sanitizer.js";
 import { logger } from "../utils/logger.js";
@@ -47,6 +48,38 @@ function sendError(res: Response, status: number, message: string): void {
   res.status(status).json({ error: message });
 }
 
+/**
+ * 查詢字串的值 → 與 supabase-js `.eq(c, v)` 相同的字串(陣列 `?a=x&a=y` 會被它串成 "x,y")。
+ */
+function qstr(v: unknown): string {
+  return String(v);
+}
+
+/**
+ * 原程式 `Number(x)` 放進 insert 物件:supabase-js 以 JSON 送出,NaN / Infinity 會變成 null。
+ * 改成參數時照樣轉成 null,行為才一致。
+ */
+function jsonNumber(n: number): number | null {
+  return Number.isFinite(n) ? n : null;
+}
+
+/** 模板列表的 WHERE($1 page_kind、$2 animation、$3 featured、$4 tag 陣列);資料與 count 共用 */
+const TEMPLATE_LIST_WHERE = `is_active = true
+        AND ($1::text IS NULL OR page_kind = $1)
+        AND ($2::text IS NULL OR animation_type = $2)
+        AND ($3::boolean IS NULL OR is_featured = $3)
+        AND ($4::text[] IS NULL OR category_tags @> $4::text[])`;
+
+/** 專案列表的 WHERE($1 status);資料與 count 共用 */
+const PROJECT_LIST_WHERE = `($1::text IS NULL OR p.status = $1)`;
+
+/** 已發布清單的 WHERE;資料與 count 共用 */
+const PUBLISHED_PROJECTS_WHERE = `status = 'published' AND custom_slug IS NOT NULL`;
+
+/** 名單列表的 WHERE($1 status、$2 搜尋樣式);資料與 count 共用 */
+const LEAD_LIST_WHERE = `($1::text IS NULL OR status = $1)
+          AND ($2::text IS NULL OR name ILIKE $2 OR phone ILIKE $2 OR email ILIKE $2)`;
+
 // ─────────────────────────────────────────────────────────────
 // 公開 API
 // ─────────────────────────────────────────────────────────────
@@ -71,30 +104,31 @@ router.get("/templates", async (req: Request, res: Response): Promise<void> => {
     const from  = (page - 1) * limit;
     const to    = from + limit - 1;
 
-    let query = supabaseAdmin
-      .from("lp_templates")
-      .select(
-        "id, template_code, template_slug, page_kind, category_tags, " +
-        "page_layout, animation_type, brand_name, html_title, " +
-        "thumbnail_url, preview_url, jsx_component_key, color_vars, " +
-        "is_featured, sort_order, is_active",
-        { count: "exact" },
-      )
-      .eq("is_active", true)
-      .order("sort_order", { ascending: true })
-      .order("id",         { ascending: true })
-      .range(from, to);
-
-    if (page_kind) query = query.eq("page_kind", page_kind as string);
-    if (animation)  query = query.eq("animation_type", animation as string);
-    if (featured === "1") query = query.eq("is_featured", true);
-    if (tag)        query = query.contains("category_tags", [tag as string]);
-
-    const { data, error, count } = await query;
-    if (error) throw error;
+    const { limit: take, offset: skip } = rangeToLimit(from, to);
+    const params = [
+      page_kind ? qstr(page_kind) : null,
+      animation ? qstr(animation) : null,
+      featured === "1" ? true : null,
+      // .contains("category_tags", [tag]);重複的 ?tag=a&tag=b 在 supabase-js 會變成 {a,b} → 攤平成兩個元素
+      tag ? ([] as unknown[]).concat(tag).map(String) : null,
+    ];
+    const [data, count] = await Promise.all([
+      db.many(
+        `SELECT id, template_code, template_slug, page_kind, category_tags,
+                page_layout, animation_type, brand_name, html_title,
+                thumbnail_url, preview_url, jsx_component_key, color_vars,
+                is_featured, sort_order, is_active
+           FROM lp_templates
+          WHERE ${TEMPLATE_LIST_WHERE}
+          ORDER BY sort_order ASC, id ASC
+          LIMIT $5 OFFSET $6`,
+        [...params, take, skip],
+      ),
+      db.count(`SELECT count(*) FROM lp_templates WHERE ${TEMPLATE_LIST_WHERE}`, params),
+    ]);
 
     res.json({
-      data:       data ?? [],
+      data:       data,
       total:      count ?? 0,
       page,
       limit,
@@ -119,45 +153,32 @@ router.get("/templates/:id", async (req: Request, res: Response): Promise<void> 
   if (!isValid) { sendError(res, 400, errorMessage!); return; }
 
   try {
-    const { data: template, error: tErr } = await supabaseAdmin
-      .from("lp_templates")
-      .select("*")
-      .eq("id", numericValue)
-      .eq("is_active", true)
-      .single();
+    const template = await badInputAsNull(
+      db.maybeOne(`SELECT * FROM lp_templates WHERE id = $1 AND is_active = true`, [numericValue]),
+    );
 
-    if (tErr || !template) { sendError(res, 404, "找不到此模板"); return; }
+    if (!template) { sendError(res, 404, "找不到此模板"); return; }
 
     // sections（排序後回傳）
-    const { data: sections, error: sErr } = await supabaseAdmin
-      .from("lp_template_sections")
-      .select("*")
-      .eq("template_id", numericValue)
-      .order("sort_order", { ascending: true });
-
-    if (sErr) throw sErr;
+    const sections = await db.many(
+      `SELECT * FROM lp_template_sections WHERE template_id = $1 ORDER BY sort_order ASC`,
+      [numericValue],
+    );
 
     // fields（含 section_id 對應）
-    const { data: fields, error: fErr } = await supabaseAdmin
-      .from("lp_template_fields")
-      .select("*")
-      .eq("template_id", numericValue)
-      .eq("is_visible", true)
-      .order("sort_order", { ascending: true });
-
-    if (fErr) throw fErr;
+    const fields = await db.many<{ id: number }>(
+      `SELECT * FROM lp_template_fields WHERE template_id = $1 AND is_visible = true ORDER BY sort_order ASC`,
+      [numericValue],
+    );
 
     // 若要求同時回傳 options
     let options: unknown[] = [];
     if (req.query.include_options === "1" && fields && fields.length > 0) {
       const fieldIds = fields.map((f: { id: number }) => f.id);
-      const { data: opts, error: oErr } = await supabaseAdmin
-        .from("lp_template_field_options")
-        .select("*")
-        .in("field_id", fieldIds)
-        .order("sort_order", { ascending: true });
-      if (oErr) throw oErr;
-      options = opts ?? [];
+      options = await db.many(
+        `SELECT * FROM lp_template_field_options WHERE field_id = ANY($1::bigint[]) ORDER BY sort_order ASC`,
+        [fieldIds],
+      );
     }
 
     res.json({ template, sections: sections ?? [], fields: fields ?? [], options });
@@ -178,25 +199,32 @@ router.get("/projects/slug/:slug", async (req: Request, res: Response): Promise<
 
   try {
     // 主查詢：不 join lp_template_variants（避免 migration 023 未跑時整個 query 壞掉）
-    const { data: project, error: pErr } = await supabaseAdmin
-      .from("lp_projects")
-      .select("*, lp_templates(template_code, jsx_component_key, color_vars, animation_type)")
-      .eq("custom_slug", slug)
-      .eq("status", "published")
-      .single();
+    // lp_templates 是多對一(lp_projects.template_id → lp_templates.id),規範 §5.5
+    const project = await badInputAsNull(
+      db.maybeOne<Record<string, unknown> & { id: number; lp_templates: Record<string, unknown> | null }>(
+        `SELECT p.*,
+                (SELECT to_jsonb(x) FROM (
+                   SELECT lp_templates.template_code, lp_templates.jsx_component_key,
+                          lp_templates.color_vars, lp_templates.animation_type
+                     FROM lp_templates WHERE lp_templates.id = p.template_id
+                 ) x) AS lp_templates
+           FROM lp_projects p
+          WHERE p.custom_slug = $1 AND p.status = 'published'`,
+        [slug],
+      ),
+    );
 
-    if (pErr || !project) { sendError(res, 404, "找不到此頁面"); return; }
+    if (!project) { sendError(res, 404, "找不到此頁面"); return; }
 
     // 若 project 有 variant_id，另外查 variant color_vars 並合併
     // 用 try-catch 包住，確保 migration 023 未跑時不影響主流程
     const variantId = (project as Record<string, unknown>).variant_id as number | null;
     if (variantId && project.lp_templates) {
       try {
-        const { data: variant } = await supabaseAdmin
-          .from("lp_template_variants")
-          .select("color_vars")
-          .eq("id", variantId)
-          .maybeSingle();
+        const variant = await db.maybeOne<{ color_vars: unknown }>(
+          `SELECT color_vars FROM lp_template_variants WHERE id = $1`,
+          [variantId],
+        );
         if (variant?.color_vars) {
           (project.lp_templates as { color_vars: Record<string, string> }).color_vars = {
             ...(project.lp_templates as { color_vars: Record<string, string> }).color_vars,
@@ -209,15 +237,12 @@ router.get("/projects/slug/:slug", async (req: Request, res: Response): Promise<
     }
 
     // 解析後的欄位值（用 view）
-    const { data: resolvedFields, error: rfErr } = await supabaseAdmin
-      .from("vw_lp_project_resolved_fields")
-      .select("*")
-      .eq("project_id", project.id)
-      .order("field_sort_order", { ascending: true });
+    const resolvedFields = await db.many(
+      `SELECT * FROM vw_lp_project_resolved_fields WHERE project_id = $1 ORDER BY field_sort_order ASC`,
+      [project.id],
+    );
 
-    if (rfErr) throw rfErr;
-
-    res.json({ project, resolvedFields: resolvedFields ?? [] });
+    res.json({ project, resolvedFields });
   } catch (err) {
     logger.error("landing project slug 查詢失敗", err);
     sendError(res, 500, "無法取得頁面資料");
@@ -241,24 +266,27 @@ router.get("/projects", authenticateToken, requireAdmin, async (req: Request, re
     const to    = from + limit - 1;
     const status = req.query.status as string | undefined;
 
-    let query = supabaseAdmin
-      .from("lp_projects")
-      .select(
-        "id, project_code, project_name, customer_name, status, " +
-        "custom_slug, published_at, created_at, updated_at, " +
-        "lp_templates(template_code, template_slug, thumbnail_url)",
-        { count: "exact" },
-      )
-      .order("updated_at", { ascending: false })
-      .range(from, to);
-
-    if (status) query = query.eq("status", status);
-
-    const { data, error, count } = await query;
-    if (error) throw error;
+    const { limit: take, offset: skip } = rangeToLimit(from, to);
+    const params = [status ? qstr(status) : null];
+    const [data, count] = await Promise.all([
+      db.many(
+        `SELECT p.id, p.project_code, p.project_name, p.customer_name, p.status,
+                p.custom_slug, p.published_at, p.created_at, p.updated_at,
+                (SELECT to_jsonb(x) FROM (
+                   SELECT lp_templates.template_code, lp_templates.template_slug, lp_templates.thumbnail_url
+                     FROM lp_templates WHERE lp_templates.id = p.template_id
+                 ) x) AS lp_templates
+           FROM lp_projects p
+          WHERE ${PROJECT_LIST_WHERE}
+          ORDER BY p.updated_at DESC
+          LIMIT $2 OFFSET $3`,
+        [...params, take, skip],
+      ),
+      db.count(`SELECT count(*) FROM lp_projects p WHERE ${PROJECT_LIST_WHERE}`, params),
+    ]);
 
     res.json({
-      data:       data ?? [],
+      data:       data,
       total:      count ?? 0,
       page,
       limit,
@@ -303,14 +331,12 @@ router.post("/projects", authenticateToken, requireAdmin, async (req: Request, r
   }
 
   // 驗證 template 存在
-  const { data: tmpl, error: tmplErr } = await supabaseAdmin
-    .from("lp_templates")
-    .select("id")
-    .eq("id", Number(template_id))
-    .eq("is_active", true)
-    .single();
+  // 0 列 / 壞輸入(Number("abc") = NaN → 22P02)→ 404(同舊的 if (tmplErr || !tmpl))
+  const tmpl = await badInputAsNull(
+    db.maybeOne(`SELECT id FROM lp_templates WHERE id = $1 AND is_active = true`, [Number(template_id)]),
+  );
 
-  if (tmplErr || !tmpl) {
+  if (!tmpl) {
     sendError(res, 404, "找不到此模板");
     return;
   }
@@ -321,32 +347,32 @@ router.post("/projects", authenticateToken, requireAdmin, async (req: Request, r
   const project_code = `LP_${datePart}_${randPart}`;
 
   try {
-    const { data, error } = await supabaseAdmin
-      .from("lp_projects")
-      .insert({
-        template_id:     Number(template_id),
+    const data = await db.one(
+      `INSERT INTO lp_projects (template_id, project_code, project_name, customer_name, course_id, locale,
+         custom_slug, seo_title, seo_description, seo_keywords, og_title, og_description,
+         hero_image_url, logo_url, og_image_url, favicon_url, settings_json, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text[], $11, $12, $13, $14, $15, $16, $17::jsonb, 'draft')
+       RETURNING *`,
+      [
+        jsonNumber(Number(template_id)),
         project_code,
-        project_name:    String(project_name).trim().slice(0, 255),
-        customer_name:   customer_name  ? String(customer_name).trim().slice(0, 255)  : null,
-        course_id:       course_id      ? Number(course_id)       : null,
-        locale:          locale         ? String(locale).slice(0, 16) : "zh-Hant",
-        custom_slug:     custom_slug    ? String(custom_slug).trim().slice(0, 255).toLowerCase() : null,
-        seo_title:       seo_title      || null,
-        seo_description: seo_description || null,
-        seo_keywords:    Array.isArray(seo_keywords) ? seo_keywords : [],
-        og_title:        og_title       || null,
-        og_description:  og_description || null,
-        hero_image_url:  hero_image_url || null,
-        logo_url:        logo_url       || null,
-        og_image_url:    og_image_url   || null,
-        favicon_url:     favicon_url    || null,
-        settings_json:   settings_json  || {},
-        status:          "draft",
-      })
-      .select()
-      .single();
-
-    if (error) throw error;
+        String(project_name).trim().slice(0, 255),
+        customer_name  ? String(customer_name).trim().slice(0, 255)  : null,
+        course_id      ? jsonNumber(Number(course_id)) : null,
+        locale         ? String(locale).slice(0, 16) : "zh-Hant",
+        custom_slug    ? String(custom_slug).trim().slice(0, 255).toLowerCase() : null,
+        seo_title      || null,
+        seo_description || null,
+        Array.isArray(seo_keywords) ? seo_keywords : [],
+        og_title       || null,
+        og_description || null,
+        hero_image_url || null,
+        logo_url       || null,
+        og_image_url   || null,
+        favicon_url    || null,
+        db.json(settings_json  || {}),
+      ],
+    );
 
     logger.info("建立 LP 專案", { project_code, template_id, admin: req.user?.email });
     res.status(201).json(data);
@@ -364,20 +390,18 @@ router.post("/projects", authenticateToken, requireAdmin, async (req: Request, r
  */
 router.get("/projects/published", async (req: Request, res: Response): Promise<void> => {
   try {
-    const { data, error, count } = await supabaseAdmin
-      .from("lp_projects")
-      .select(
-        "id, project_name, custom_slug, seo_title, seo_description, published_at, updated_at",
-        { count: "exact" },
-      )
-      .eq("status", "published")
-      .not("custom_slug", "is", null)
-      .order("published_at", { ascending: false })
-      .limit(50);
+    const [data, count] = await Promise.all([
+      db.many(
+        `SELECT id, project_name, custom_slug, seo_title, seo_description, published_at, updated_at
+           FROM lp_projects
+          WHERE ${PUBLISHED_PROJECTS_WHERE}
+          ORDER BY published_at DESC
+          LIMIT 50`,
+      ),
+      db.count(`SELECT count(*) FROM lp_projects WHERE ${PUBLISHED_PROJECTS_WHERE}`),
+    ]);
 
-    if (error) throw error;
-
-    res.json({ data: data ?? [], total: count ?? 0 });
+    res.json({ data, total: count });
   } catch (err) {
     logger.error("landing published projects 列表失敗", err);
     sendError(res, 500, "無法取得頁面列表");
@@ -394,24 +418,27 @@ router.get("/projects/:id", authenticateToken, requireAdmin, async (req: Request
   if (!isValid) { sendError(res, 400, errorMessage!); return; }
 
   try {
-    const { data: project, error: pErr } = await supabaseAdmin
-      .from("lp_projects")
-      .select("*, lp_templates(*)")
-      .eq("id", numericValue)
-      .single();
+    const project = await badInputAsNull(
+      db.maybeOne(
+        `SELECT p.*,
+                (SELECT to_jsonb(x) FROM (
+                   SELECT lp_templates.* FROM lp_templates WHERE lp_templates.id = p.template_id
+                 ) x) AS lp_templates
+           FROM lp_projects p
+          WHERE p.id = $1`,
+        [numericValue],
+      ),
+    );
 
-    if (pErr || !project) { sendError(res, 404, "找不到此專案"); return; }
+    if (!project) { sendError(res, 404, "找不到此專案"); return; }
 
     // 解析後的欄位值（用 view）
-    const { data: resolvedFields, error: rfErr } = await supabaseAdmin
-      .from("vw_lp_project_resolved_fields")
-      .select("*")
-      .eq("project_id", numericValue)
-      .order("field_sort_order", { ascending: true });
+    const resolvedFields = await db.many(
+      `SELECT * FROM vw_lp_project_resolved_fields WHERE project_id = $1 ORDER BY field_sort_order ASC`,
+      [numericValue],
+    );
 
-    if (rfErr) throw rfErr;
-
-    res.json({ project, resolvedFields: resolvedFields ?? [] });
+    res.json({ project, resolvedFields });
   } catch (err) {
     logger.error("landing project 詳情失敗", err);
     sendError(res, 500, "無法取得專案詳情");
@@ -461,14 +488,24 @@ router.put("/projects/:id", authenticateToken, requireAdmin, async (req: Request
   }
 
   try {
-    const { data, error } = await supabaseAdmin
-      .from("lp_projects")
-      .update(updates)
-      .eq("id", numericValue)
-      .select("*, lp_templates(template_code, template_slug, thumbnail_url)")
-      .single();
-
-    if (error) throw error;
+    // settings_json 是 jsonb → 包 db.json();null 照寫 SQL NULL(NOT NULL → 23502,同舊行為)
+    const patch: Record<string, unknown> = { ...updates };
+    if (patch.settings_json !== undefined && patch.settings_json !== null) patch.settings_json = db.json(patch.settings_json);
+    const set = patchSet(patch, ALLOWED_FIELDS, 2);
+    if (!set) throw new Error("lp_projects 更新:沒有任何欄位");
+    // 0 列 → 舊程式 single() 報 PGRST116 → 500(下面的 404 分支原本就到不了);db.one 0 列同樣 throw → 500
+    const data = await db.one(
+      `WITH p AS (
+         UPDATE lp_projects SET ${set.sql} WHERE id = $1 RETURNING *
+       )
+       SELECT p.*,
+              (SELECT to_jsonb(x) FROM (
+                 SELECT lp_templates.template_code, lp_templates.template_slug, lp_templates.thumbnail_url
+                   FROM lp_templates WHERE lp_templates.id = p.template_id
+               ) x) AS lp_templates
+         FROM p`,
+      [numericValue, ...set.values],
+    );
     if (!data) { sendError(res, 404, "找不到此專案"); return; }
 
     logger.info("更新 LP 專案", { id: numericValue, fields: Object.keys(updates), admin: req.user?.email });
@@ -501,13 +538,10 @@ router.put(
     }
 
     // 確認專案存在
-    const { data: proj, error: projErr } = await supabaseAdmin
-      .from("lp_projects")
-      .select("id")
-      .eq("id", numericValue)
-      .single();
+    // 這段在 try 外(同原程式):查詢失敗 → 交給 Express 錯誤處理
+    const proj = await badInputAsNull(db.maybeOne(`SELECT id FROM lp_projects WHERE id = $1`, [numericValue]));
 
-    if (projErr || !proj) { sendError(res, 404, "找不到此專案"); return; }
+    if (!proj) { sendError(res, 404, "找不到此專案"); return; }
 
     // 建立 upsert rows
     const rows = values
@@ -529,12 +563,20 @@ router.put(
     }
 
     try {
-      const { data, error } = await supabaseAdmin
-        .from("lp_project_field_values")
-        .upsert(rows, { onConflict: "project_id,field_id,sort_order" })
-        .select();
-
-      if (error) throw error;
+      // 陣列 upsert(規範 §6.1 / §6.3):json_populate_recordset 轉型(NaN 經 JSON 變 null,同 supabase-js)
+      const data = await db.many(
+        `INSERT INTO lp_project_field_values
+           (project_id, field_id, value_text, value_json, cloudinary_url, cloudinary_public_id, sort_order, updated_by)
+         SELECT project_id, field_id, value_text, value_json, cloudinary_url, cloudinary_public_id, sort_order, updated_by
+           FROM json_populate_recordset(null::lp_project_field_values, $1::json)
+         ON CONFLICT (project_id, field_id, sort_order) DO UPDATE
+           SET project_id = EXCLUDED.project_id, field_id = EXCLUDED.field_id, value_text = EXCLUDED.value_text,
+               value_json = EXCLUDED.value_json, cloudinary_url = EXCLUDED.cloudinary_url,
+               cloudinary_public_id = EXCLUDED.cloudinary_public_id, sort_order = EXCLUDED.sort_order,
+               updated_by = EXCLUDED.updated_by
+         RETURNING *`,
+        [db.json(rows)],
+      );
 
       logger.info("更新 LP 專案欄位值", { project_id: numericValue, count: rows.length, admin: req.user?.email });
       res.json({ updated: data?.length ?? 0, data: data ?? [] });
@@ -555,12 +597,7 @@ router.delete("/projects/:id", authenticateToken, requireAdmin, async (req: Requ
   if (!isValid) { sendError(res, 400, errorMessage!); return; }
 
   try {
-    const { error } = await supabaseAdmin
-      .from("lp_projects")
-      .delete()
-      .eq("id", numericValue);
-
-    if (error) throw error;
+    await db.query(`DELETE FROM lp_projects WHERE id = $1`, [numericValue]);
 
     // 硬刪除 → 清掉 `lp-images/{projectId}/` 整個資料夾
     const removed = await deleteFolder(LP_IMAGE_BUCKET, String(numericValue));
@@ -590,14 +627,14 @@ router.get("/templates/:id/variants", async (req: Request, res: Response): Promi
   if (!isValid) { sendError(res, 400, errorMessage!); return; }
 
   try {
-    const { data, error } = await supabaseAdmin
-      .from("lp_template_variants")
-      .select("id, variant_key, label, label_en, color_vars, preview_thumbnail, is_default, sort_order")
-      .eq("template_id", numericValue)
-      .order("sort_order", { ascending: true });
-
-    if (error) throw error;
-    res.json({ variants: data ?? [] });
+    const data = await db.many(
+      `SELECT id, variant_key, label, label_en, color_vars, preview_thumbnail, is_default, sort_order
+         FROM lp_template_variants
+        WHERE template_id = $1
+        ORDER BY sort_order ASC`,
+      [numericValue],
+    );
+    res.json({ variants: data });
   } catch (err) {
     logger.error("取得 variant 失敗", err);
     sendError(res, 500, "取得樣式方案失敗");
@@ -756,12 +793,18 @@ router.post("/leads", leadLimiter, async (req: Request, res: Response) => {
 
     // 1) 落地：寫入 lp_leads
     let stored = false;
-    const { error: dbErr } = await supabaseAdmin.from("lp_leads").insert(row);
-    if (dbErr) {
+    try {
+      await db.query(
+        `INSERT INTO lp_leads (project_id, project_slug, project_name, name, phone, email, line_id, instagram,
+           answers, summary, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)`,
+        [row.project_id, row.project_slug, row.project_name, row.name, row.phone, row.email, row.line_id,
+          row.instagram, db.json(row.answers), row.summary, row.status],
+      );
+      stored = true;
+    } catch (dbErr) {
       // 資料表尚未建立（migration 未套用）時不擋使用者，改由信件保底
       logger.error("lp_leads 寫入失敗", dbErr);
-    } else {
-      stored = true;
     }
 
     // 2) 通知：寄信給教練（附完整逐題答案）
@@ -851,32 +894,25 @@ router.get(
       const to = from + limit - 1;
       const statusFilter = String(req.query.status || "").trim();
 
-      let query = supabaseAdmin
-        .from("lp_leads")
-        .select(LEAD_LIST_COLUMNS, { count: "exact" })
-        .order("created_at", { ascending: false })
-        .range(from, to);
-
-      if (
-        statusFilter &&
-        (LEAD_STATUSES as readonly string[]).includes(statusFilter)
-      ) {
-        query = query.eq("status", statusFilter);
-      }
-
+      const { limit: take, offset: skip } = rangeToLimit(from, to);
       const safeSearch = sanitizeSearchQuery(req.query.search);
-      if (safeSearch) {
-        // sanitizeSearchQuery 已移除 , ( ) . 等 PostgREST 中繼字元，可安全組 .or()
-        query = query.or(
-          `name.ilike.%${safeSearch}%,phone.ilike.%${safeSearch}%,email.ilike.%${safeSearch}%`,
-        );
-      }
-
-      const { data, error, count } = await query;
-      if (error) throw error;
+      const params = [
+        statusFilter && (LEAD_STATUSES as readonly string[]).includes(statusFilter) ? statusFilter : null,
+        safeSearch ? likePattern(safeSearch) : null,
+      ];
+      const [data, count] = await Promise.all([
+        db.many(
+          `SELECT ${LEAD_LIST_COLUMNS} FROM lp_leads
+            WHERE ${LEAD_LIST_WHERE}
+            ORDER BY created_at DESC
+            LIMIT $3 OFFSET $4`,
+          [...params, take, skip],
+        ),
+        db.count(`SELECT count(*) FROM lp_leads WHERE ${LEAD_LIST_WHERE}`, params),
+      ]);
 
       res.json({
-        data: data ?? [],
+        data: data,
         total: count ?? 0,
         page,
         limit,
@@ -901,16 +937,11 @@ router.get(
     try {
       const results = await Promise.all(
         LEAD_STATUSES.map(async (status) => {
-          const { count } = await supabaseAdmin
-            .from("lp_leads")
-            .select("id", { count: "exact", head: true })
-            .eq("status", status);
+          const count = await db.count(`SELECT count(*) FROM lp_leads WHERE status = $1`, [status]);
           return [status, count || 0] as const;
         }),
       );
-      const { count: total } = await supabaseAdmin
-        .from("lp_leads")
-        .select("id", { count: "exact", head: true });
+      const total = await db.count(`SELECT count(*) FROM lp_leads`);
 
       const byStatus = Object.fromEntries(results) as Record<LeadStatus, number>;
       res.json({ total: total || 0, ...byStatus });
@@ -934,12 +965,7 @@ router.get(
     if (!isValid) { sendError(res, 400, errorMessage!); return; }
 
     try {
-      const { data, error } = await supabaseAdmin
-        .from("lp_leads")
-        .select("*")
-        .eq("id", numericValue)
-        .maybeSingle();
-      if (error) throw error;
+      const data = await db.maybeOne(`SELECT * FROM lp_leads WHERE id = $1`, [numericValue]);
       if (!data) { sendError(res, 404, "找不到此報名"); return; }
       res.json(data);
     } catch (err) {
@@ -968,13 +994,10 @@ router.put(
     }
 
     try {
-      const { data, error } = await supabaseAdmin
-        .from("lp_leads")
-        .update({ status, updated_at: new Date().toISOString() })
-        .eq("id", numericValue)
-        .select("id, status, updated_at")
-        .maybeSingle();
-      if (error) throw error;
+      const data = await db.maybeOne(
+        `UPDATE lp_leads SET status = $2, updated_at = $3 WHERE id = $1 RETURNING id, status, updated_at`,
+        [numericValue, status, new Date().toISOString()],
+      );
       if (!data) { sendError(res, 404, "找不到此報名"); return; }
       res.json(data);
     } catch (err) {
@@ -999,13 +1022,10 @@ router.put(
     const note = String(req.body.coach_note ?? "").slice(0, COACH_NOTE_MAX);
 
     try {
-      const { data, error } = await supabaseAdmin
-        .from("lp_leads")
-        .update({ coach_note: note || null, updated_at: new Date().toISOString() })
-        .eq("id", numericValue)
-        .select("id, coach_note, updated_at")
-        .maybeSingle();
-      if (error) throw error;
+      const data = await db.maybeOne(
+        `UPDATE lp_leads SET coach_note = $2, updated_at = $3 WHERE id = $1 RETURNING id, coach_note, updated_at`,
+        [numericValue, note || null, new Date().toISOString()],
+      );
       if (!data) { sendError(res, 404, "找不到此報名"); return; }
       res.json(data);
     } catch (err) {
@@ -1028,18 +1048,11 @@ router.delete(
     if (!isValid) { sendError(res, 400, errorMessage!); return; }
 
     try {
-      const { data: existing } = await supabaseAdmin
-        .from("lp_leads")
-        .select("id")
-        .eq("id", numericValue)
-        .maybeSingle();
+      // 原程式不看這條的 error(失敗 → existing = null → 404)
+      const existing = await badInputAsNull(db.maybeOne(`SELECT id FROM lp_leads WHERE id = $1`, [numericValue]));
       if (!existing) { sendError(res, 404, "找不到此報名"); return; }
 
-      const { error } = await supabaseAdmin
-        .from("lp_leads")
-        .delete()
-        .eq("id", numericValue);
-      if (error) throw error;
+      await db.query(`DELETE FROM lp_leads WHERE id = $1`, [numericValue]);
 
       logger.info("刪除 LP 報名", { id: numericValue, admin: req.user?.email });
       res.json({ success: true });
