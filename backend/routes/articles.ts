@@ -45,6 +45,7 @@ import {
   pingIndexNowBounded,
   sitemapUrl,
 } from "../utils/indexNow.js";
+import { dbErrorStatus, EmptyPatchError } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -119,7 +120,7 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
       try {
         data = await db.many(
           `SELECT ${ARTICLE_LIST_COLUMNS} FROM articles WHERE ${PUBLIC_LIST_WHERE}
-            ORDER BY published_at DESC LIMIT $3 OFFSET $4`,
+            ORDER BY published_at DESC, article_id DESC LIMIT $3 OFFSET $4`,
           [...params, take, skip],
         );
       } catch (e) {
@@ -127,7 +128,7 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
         degraded = true;
         data = await db.many(
           `SELECT ${ARTICLE_LIST_LEGACY_COLUMNS} FROM articles WHERE ${PUBLIC_LIST_WHERE}
-            ORDER BY published_at DESC LIMIT $3 OFFSET $4`,
+            ORDER BY published_at DESC, article_id DESC LIMIT $3 OFFSET $4`,
           [...params, take, skip],
         );
       }
@@ -160,9 +161,43 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
       message: error.message,
       details: error.details,
     });
-    res.status(500).json({ error: "取得文章失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得文章失敗" });
   }
 });
+
+/**
+ * 檢查文章 slug 是否已存在
+ * @route GET /api/articles/check-slug?slug=xxx&excludeId=xxx
+ *
+ * 刻意差異 KD-15(P-10):必須定義在 `GET /:identifier` 之前,否則被當成 slug「check-slug」查文章 → 永遠 404。
+ */
+router.get(
+  "/check-slug",
+  authenticateToken,
+  requireAdmin,
+  async (req: Request, res: Response): Promise<void> => {
+    try {
+      const { slug, excludeId } = req.query;
+      if (!slug || typeof slug !== "string") {
+        res.status(400).json({ error: "請提供 slug 參數" });
+        return;
+      }
+
+      // 編輯時排除自己
+      const count = await db.count(
+        `SELECT count(*) FROM articles
+          WHERE article_slug = $1 AND deleted_at IS NULL
+            AND ($2::int IS NULL OR article_id <> $2::int)`,
+        [slug, excludeId && typeof excludeId === "string" ? excludeId : null],
+      );
+
+      res.json({ exists: (count ?? 0) > 0 });
+    } catch (err) {
+      logger.error("Check slug error:", err);
+      res.status(dbErrorStatus(err)).json({ error: "檢查 slug 失敗" });
+    }
+  },
+);
 
 /**
  * 取得單一文章（依 slug 或 id）
@@ -212,7 +247,7 @@ router.get(
       res.json(data);
     } catch (err) {
       logger.error("Get article error:", err);
-      res.status(500).json({ error: "取得文章失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得文章失敗" });
     }
   },
 );
@@ -237,7 +272,7 @@ router.get(
       res.json(data);
     } catch (err) {
       logger.error("Get article ratings error:", err);
-      res.status(500).json({ error: "取得評分失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得評分失敗" });
     }
   },
 );
@@ -308,7 +343,7 @@ router.get(
       res.json(commentsWithReplies);
     } catch (err) {
       logger.error("Get article comments error:", err);
-      res.status(500).json({ error: "取得留言失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得留言失敗" });
     }
   },
 );
@@ -389,7 +424,7 @@ router.post(
       res.json(data);
     } catch (err) {
       logger.error("Create article rating error:", err);
-      res.status(500).json({ error: "評分失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "評分失敗" });
     }
   },
 );
@@ -509,7 +544,7 @@ router.post(
       res.json(data);
     } catch (err) {
       logger.error("Create article comment error:", err);
-      res.status(500).json({ error: "留言失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "留言失敗" });
     }
   },
 );
@@ -542,7 +577,7 @@ router.get(
         [data, count] = await Promise.all([
           db.many(
             `SELECT * FROM articles WHERE ${ADMIN_LIST_WHERE}
-              ORDER BY created_at DESC LIMIT $3 OFFSET $4`,
+              ORDER BY created_at DESC, article_id DESC LIMIT $3 OFFSET $4`,
             [...params, take, skip],
           ),
           db.count(`SELECT count(*) FROM articles WHERE ${ADMIN_LIST_WHERE}`, params),
@@ -571,7 +606,7 @@ router.get(
         code: error.code,
         message: error.message,
       });
-      res.status(500).json({ error: "取得文章失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得文章失敗" });
     }
   },
 );
@@ -738,7 +773,7 @@ router.post(
       res.json(data);
     } catch (err) {
       logger.error("Create article error:", err);
-      res.status(500).json({ error: "建立文章失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "建立文章失敗" });
     }
   },
 );
@@ -852,7 +887,7 @@ router.put(
       try {
         // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;db.one 0 列同樣 throw → 500
         const set = patchSet(patch, ARTICLE_PATCH_COLS, 2);
-        if (!set) throw new Error("articles 更新:沒有任何欄位");
+        if (!set) throw new EmptyPatchError("articles 更新:沒有任何欄位");
         data = await db.one(`UPDATE articles SET ${set.sql} WHERE article_id = $1 RETURNING *`, [id, ...set.values]);
       } catch (error) {
         // 041 還沒貼就送了 AEO 欄位 → 明確 503（其餘欄位未寫入，業主貼完 SQL 再存一次即可）
@@ -906,7 +941,7 @@ router.put(
       res.json(data);
     } catch (err) {
       logger.error("Update article error:", err);
-      res.status(500).json({ error: "更新文章失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新文章失敗" });
     }
   },
 );
@@ -945,7 +980,7 @@ router.delete(
       res.json({ message: "文章已刪除" });
     } catch (err) {
       logger.error("Delete article error:", err);
-      res.status(500).json({ error: "刪除文章失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除文章失敗" });
     }
   },
 );
@@ -965,7 +1000,7 @@ router.put(
 
       // isVisible 沒給 → 原本 supabase-js 丟掉該鍵 = 空 PATCH → single() PGRST116 → 500
       const set = patchSet({ is_visible: isVisible }, ["is_visible"], 2);
-      if (!set) throw new Error("article_comments 更新:沒有任何欄位");
+      if (!set) throw new EmptyPatchError("article_comments 更新:沒有任何欄位");
       const data = await db.one<Record<string, unknown> & { article_id: number }>(
         `UPDATE article_comments SET ${set.sql} WHERE comment_id = $1 RETURNING *`,
         [commentId, ...set.values],
@@ -979,44 +1014,13 @@ router.put(
       res.json(data);
     } catch (err) {
       logger.error("Update comment visibility error:", err);
-      res.status(500).json({ error: "更新留言失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新留言失敗" });
     }
   },
 );
 
 // ===== 輔助函數 =====
 
-/**
- * 檢查文章 slug 是否已存在
- * @route GET /api/articles/check-slug?slug=xxx&excludeId=xxx
- */
-router.get(
-  "/check-slug",
-  authenticateToken,
-  requireAdmin,
-  async (req: Request, res: Response): Promise<void> => {
-    try {
-      const { slug, excludeId } = req.query;
-      if (!slug || typeof slug !== "string") {
-        res.status(400).json({ error: "請提供 slug 參數" });
-        return;
-      }
-
-      // 編輯時排除自己
-      const count = await db.count(
-        `SELECT count(*) FROM articles
-          WHERE article_slug = $1 AND deleted_at IS NULL
-            AND ($2::int IS NULL OR article_id <> $2::int)`,
-        [slug, excludeId && typeof excludeId === "string" ? excludeId : null],
-      );
-
-      res.json({ exists: (count ?? 0) > 0 });
-    } catch (err) {
-      logger.error("Check slug error:", err);
-      res.status(500).json({ error: "檢查 slug 失敗" });
-    }
-  },
-);
 
 /**
  * 更新文章評分統計

@@ -22,6 +22,7 @@ import { db } from "../db/index.js";
 import { authenticateToken, requireAdmin } from "../middleware/auth.js";
 import { createRateLimiter } from "../middleware/rateLimiter.js";
 import { logger } from "../utils/logger.js";
+import { dbErrorStatus } from "../utils/httpStatus.js";
 
 /** 訪客提交悄悄話：同 IP 每小時最多 3 次（檔頭註解宣稱有、但原本沒掛） */
 const whisperLimiter = createRateLimiter(
@@ -116,7 +117,7 @@ router.post("/", whisperLimiter, async (req: Request, res: Response): Promise<vo
     res.json({ ok: true, message: "悄悄話已送出，謝謝你！" });
   } catch (err) {
     logger.error("提交悄悄話失敗", err as Error);
-    res.status(500).json({ error: "送出失敗，請稍後再試" });
+    res.status(dbErrorStatus(err)).json({ error: "送出失敗，請稍後再試" });
   }
 });
 
@@ -142,7 +143,7 @@ router.get(
       res.json(rows);
     } catch (err) {
       logger.error("取得悄悄話失敗", err as Error);
-      res.status(500).json({ error: "取得悄悄話失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得悄悄話失敗" });
     }
   },
 );

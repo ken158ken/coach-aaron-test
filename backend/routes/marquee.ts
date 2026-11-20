@@ -11,6 +11,7 @@
 import express, { Request, Response, Router } from "express";
 import { db, patchSet } from "../db/index.js";
 import { authenticateToken, requireAdmin } from "../middleware/auth.js";
+import { dbErrorStatus, EmptyPatchError } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -40,7 +41,7 @@ router.get("/", async (_req: Request, res: Response): Promise<void> => {
     res.json(rows);
   } catch (err) {
     console.error("Get marquee items error:", err);
-    res.status(500).json({ error: "取得 Marquee 項目失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得 Marquee 項目失敗" });
   }
 });
 
@@ -64,7 +65,7 @@ router.get(
       res.json(rows);
     } catch (err) {
       console.error("Get all marquee items error:", err);
-      res.status(500).json({ error: "取得 Marquee 項目失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得 Marquee 項目失敗" });
     }
   },
 );
@@ -99,7 +100,7 @@ router.post(
       res.json(row);
     } catch (err) {
       console.error("Create marquee item error:", err);
-      res.status(500).json({ error: "新增 Marquee 項目失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "新增 Marquee 項目失敗" });
     }
   },
 );
@@ -132,7 +133,7 @@ router.put(
 
       // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;db.one 0 列同樣 throw → 500
       const set = patchSet(updateData, MARQUEE_PATCH_COLS, 2);
-      if (!set) throw new Error("marquee 更新:沒有任何欄位");
+      if (!set) throw new EmptyPatchError("marquee 更新:沒有任何欄位");
       const row = await db.one(
         `UPDATE marquee_items SET ${set.sql} WHERE id = $1 RETURNING *`,
         [id, ...set.values],
@@ -140,7 +141,7 @@ router.put(
       res.json(row);
     } catch (err) {
       console.error("Update marquee item error:", err);
-      res.status(500).json({ error: "更新 Marquee 項目失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新 Marquee 項目失敗" });
     }
   },
 );
@@ -160,7 +161,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       console.error("Delete marquee item error:", err);
-      res.status(500).json({ error: "刪除 Marquee 項目失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除 Marquee 項目失敗" });
     }
   },
 );

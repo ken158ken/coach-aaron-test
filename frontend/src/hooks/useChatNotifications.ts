@@ -16,6 +16,7 @@ import { useAuth } from "@/context/AuthContext";
 import { chatService } from "@/services/social/chat.service";
 import type { ChatMessage, ChatConversation } from "@/services/social/chat.service";
 import { subscribeMany } from "@/services/social/realtime.service";
+import { createThrottledRefresh } from "@/services/social/unknownConversation";
 
 export interface ChatNotification {
   message: ChatMessage;
@@ -74,9 +75,17 @@ export function useChatNotifications(): {
     return () => clearInterval(t);
   }, [user, refreshConversations]);
 
-  // 訂閱所有對話 channel
+  // 收到不認得的對話(別人剛開的 DM、剛被加進的群組)→ 重抓清單(2 秒節流),不用等 60 秒輪詢
+  const unknownRefreshRef = useRef<ReturnType<typeof createThrottledRefresh> | null>(null);
   useEffect(() => {
-    if (!user || conversations.length === 0) return;
+    const r = createThrottledRefresh(refreshConversations, 2000);
+    unknownRefreshRef.current = r;
+    return () => r.cancel();
+  }, [refreshConversations]);
+
+  // 訂閱所有對話 channel(清單是空的也要訂閱:第一個 DM 也要即時出現)
+  useEffect(() => {
+    if (!user) return;
     const ids = conversations.map((c) => c.id);
     const myId = Number(user.user_id);
 
@@ -101,7 +110,7 @@ export function useChatNotifications(): {
         setUnreadTotal((prev) => prev + 1);
         flashTabTitle();
       }
-    }, refreshConversations);
+    }, refreshConversations, () => unknownRefreshRef.current?.trigger());
     return unsub;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, conversations.map((c) => c.id).join(","), location.pathname]);

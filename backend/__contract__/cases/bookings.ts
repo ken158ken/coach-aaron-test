@@ -26,7 +26,7 @@ export default defineCases("bookings", [
   { name: "送出預約 缺時間 → 400", as: "member", method: "POST", path: "/api/bookings", body: { contactPhone: "0911" }, write: true, expectStatus: 400 },
   { name: "送出預約 缺聯絡方式 → 400", as: "member", method: "POST", path: "/api/bookings", body: { ...FREE }, write: true, expectStatus: 400 },
   { name: "送出預約 時間格式錯 → 400", as: "member", method: "POST", path: "/api/bookings", body: { startAt: "x", endAt: "y", contactPhone: "0911" }, write: true, expectStatus: 400 },
-  { name: "送出預約 課程 id 非數字 → 500", as: "member", method: "POST", path: "/api/bookings",
+  { name: "送出預約 課程 id 非數字 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "member", method: "POST", path: "/api/bookings",
     body: { ...FREE, courseId: "abc", contactPhone: "0911" }, write: true, expectStatus: 500 },
 
   // ---- 我的預約(嵌入 course)----

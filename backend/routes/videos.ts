@@ -16,6 +16,7 @@ import * as mediaStore from '../storage/mediaStore.js'; // 縮圖:本機檔案(�
 import { parseStorageUrl } from '../utils/imageUrl.js';
 import { db, patchSet, rangeToLimit } from '../db/index.js';
 import { authenticateToken, requireAdmin } from '../middleware/auth.js';
+import { dbErrorStatus, EmptyPatchError } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 const THUMBNAIL_BUCKET = 'thumbnails';
@@ -98,14 +99,14 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
     // Get paginated data(count 是另一條查詢,offset 超過總數兩邊都是空清單)
     const { limit: take, offset: skip } = rangeToLimit(offset, offset + limit - 1);
     const data = await db.many(
-      `SELECT * FROM videos WHERE is_visible = true ORDER BY sort_order ASC LIMIT $1 OFFSET $2`,
+      `SELECT * FROM videos WHERE is_visible = true ORDER BY sort_order ASC, video_id ASC LIMIT $1 OFFSET $2`,
       [take, skip],
     );
 
     res.json({ data, total: count ?? 0 });
   } catch (err) {
     console.error('Get videos error:', err);
-    res.status(500).json({ error: '取得影片失敗' });
+    res.status(dbErrorStatus(err)).json({ error: '取得影片失敗' });
   }
 });
 
@@ -125,7 +126,7 @@ router.get(
       res.json(data);
     } catch (err) {
       console.error('Get all videos error:', err);
-      res.status(500).json({ error: '取得影片失敗' });
+      res.status(dbErrorStatus(err)).json({ error: '取得影片失敗' });
     }
   }
 );
@@ -230,7 +231,7 @@ router.post(
       res.json({ inserted: data.length, data });
     } catch (err) {
       console.error('Batch create videos error:', err);
-      res.status(500).json({ error: '批量新增失敗' });
+      res.status(dbErrorStatus(err)).json({ error: '批量新增失敗' });
     }
   }
 );
@@ -288,7 +289,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error('Create video error:', err);
-      res.status(500).json({ error: '新增影片失敗' });
+      res.status(dbErrorStatus(err)).json({ error: '新增影片失敗' });
     }
   }
 );
@@ -330,7 +331,7 @@ router.post(
       res.json({ url: mediaStore.publicUrl(THUMBNAIL_BUCKET, filename) });
     } catch (err) {
       console.error('Upload thumbnail error:', err);
-      res.status(500).json({ error: '上傳縮圖失敗' });
+      res.status(dbErrorStatus(err)).json({ error: '上傳縮圖失敗' });
     }
   }
 );
@@ -359,7 +360,7 @@ router.put(
       res.json({ success: true });
     } catch (err) {
       console.error('Reorder videos error:', err);
-      res.status(500).json({ error: '更新排序失敗' });
+      res.status(dbErrorStatus(err)).json({ error: '更新排序失敗' });
     }
   }
 );
@@ -423,12 +424,12 @@ router.put(
         VIDEO_PATCH_COLS,
         2,
       );
-      if (!set) throw new Error('更新影片:沒有任何欄位');
+      if (!set) throw new EmptyPatchError('更新影片:沒有任何欄位');
       const data = await db.one(`UPDATE videos SET ${set.sql} WHERE video_id = $1 RETURNING *`, [id, ...set.values]);
       res.json(data);
     } catch (err) {
       console.error('Update video error:', err);
-      res.status(500).json({ error: '更新影片失敗' });
+      res.status(dbErrorStatus(err)).json({ error: '更新影片失敗' });
     }
   }
 );
@@ -453,7 +454,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       console.error('Delete video error:', err);
-      res.status(500).json({ error: '刪除影片失敗' });
+      res.status(dbErrorStatus(err)).json({ error: '刪除影片失敗' });
     }
   }
 );

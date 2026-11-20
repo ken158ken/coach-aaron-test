@@ -83,7 +83,7 @@ export default defineCases("feedback", [
   { name: "切狀態", as: "coach", method: "PUT", path: `/api/feedback/admin/${T1}/status`, body: { status: "resolved" }, write: true },
   { name: "切狀態 非法值 → 400", as: "coach", method: "PUT", path: `/api/feedback/admin/${T1}/status`, body: { status: "done" }, write: true, expectStatus: 400 },
   { name: "切狀態 不存在 → 404", as: "coach", method: "PUT", path: `/api/feedback/admin/${NOPE}/status`, body: { status: "resolved" }, write: true, expectStatus: 404 },
-  { name: "切狀態 id 非 uuid → 500", as: "coach", method: "PUT", path: "/api/feedback/admin/abc/status", body: { status: "resolved" }, write: true, expectStatus: 500 },
+  { name: "切狀態 id 非 uuid → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "coach", method: "PUT", path: "/api/feedback/admin/abc/status", body: { status: "resolved" }, write: true, expectStatus: 500 },
   { name: "切狀態 會員 → 403", as: "member", method: "PUT", path: `/api/feedback/admin/${T1}/status`, body: { status: "resolved" }, write: true, expectStatus: 403 },
 
   // ── PUT /admin/:id/title ──

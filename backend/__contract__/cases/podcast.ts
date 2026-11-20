@@ -17,12 +17,12 @@ export default defineCases("podcast", [
 
   { name: "更新 部分欄位", as: "admin", method: "PUT", path: "/api/podcast/admin/1", body: { title: "改名", isActive: false, sortOrder: 5 }, write: true },
   { name: "更新 description 設 null", as: "admin", method: "PUT", path: "/api/podcast/admin/2", body: { description: null, category: "nutrition" }, write: true },
-  { name: "更新 空本體 → 500", as: "admin", method: "PUT", path: "/api/podcast/admin/1", body: {}, write: true, expectStatus: 500 },
-  { name: "更新 不存在 → 500", as: "admin", method: "PUT", path: "/api/podcast/admin/9999", body: { title: "x" }, write: true, expectStatus: 500 },
-  { name: "更新 title null(NOT NULL)→ 500", as: "admin", method: "PUT", path: "/api/podcast/admin/1", body: { title: null }, write: true, expectStatus: 500 },
+  { name: "更新 空本體 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "PUT", path: "/api/podcast/admin/1", body: {}, write: true, expectStatus: 500 },
+  { name: "更新 不存在 → 500", knownDiff: { id: "KD-20", reason: "P-22:要更新 / 刪除的列不存在 → 404(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "PUT", path: "/api/podcast/admin/9999", body: { title: "x" }, write: true, expectStatus: 500 },
+  { name: "更新 title null(NOT NULL)→ 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "PUT", path: "/api/podcast/admin/1", body: { title: null }, write: true, expectStatus: 500 },
   { name: "更新 category 錯 → 400", as: "admin", method: "PUT", path: "/api/podcast/admin/1", body: { category: "x" }, write: true, expectStatus: 400 },
 
   { name: "刪除", as: "admin", method: "DELETE", path: "/api/podcast/admin/3", write: true },
   { name: "刪除 不存在(仍 success)", as: "admin", method: "DELETE", path: "/api/podcast/admin/9999", write: true },
-  { name: "刪除 id 非數字 → 500", as: "admin", method: "DELETE", path: "/api/podcast/admin/abc", write: true, expectStatus: 500 },
+  { name: "刪除 id 非數字 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "DELETE", path: "/api/podcast/admin/abc", write: true, expectStatus: 500 },
 ]);

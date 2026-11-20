@@ -13,6 +13,7 @@ import {
   finalizeImageUrl,
   replaceCleanup,
 } from "../utils/imageStorage.js";
+import { dbErrorStatus, EmptyPatchError } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -54,7 +55,7 @@ router.get("/", async (_req: Request, res: Response): Promise<void> => {
     res.json(contentMap);
   } catch (err) {
     console.error("Get site content error:", err);
-    res.status(500).json({ error: "取得網站內容失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得網站內容失敗" });
   }
 });
 
@@ -82,7 +83,7 @@ router.get(
       res.json(data || null);
     } catch (err) {
       console.error("Get active popup error:", err);
-      res.status(500).json({ error: "取得彈窗失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得彈窗失敗" });
     }
   },
 );
@@ -103,7 +104,7 @@ router.get(
       res.json(data);
     } catch (err) {
       console.error("Get all site content error:", err);
-      res.status(500).json({ error: "取得網站內容失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得網站內容失敗" });
     }
   },
 );
@@ -161,7 +162,7 @@ router.put(
 
       // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;db.one 0 列同樣 throw → 500
       const set = patchSet(updateData, SITE_CONTENT_PATCH_COLS, 2);
-      if (!set) throw new Error("site_content 更新:沒有任何欄位");
+      if (!set) throw new EmptyPatchError("site_content 更新:沒有任何欄位");
       const data = await db.one(
         `UPDATE site_content SET ${set.sql} WHERE content_id = $1 RETURNING *`,
         [id, ...set.values],
@@ -174,7 +175,7 @@ router.put(
       res.json(data);
     } catch (err) {
       console.error("Update site content error:", err);
-      res.status(500).json({ error: "更新網站內容失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新網站內容失敗" });
     }
   },
 );
@@ -218,7 +219,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error("Create site content error:", err);
-      res.status(500).json({ error: "新增網站內容失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "新增網站內容失敗" });
     }
   },
 );
@@ -251,7 +252,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       console.error("Delete site content error:", err);
-      res.status(500).json({ error: "刪除網站內容失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除網站內容失敗" });
     }
   },
 );
@@ -272,7 +273,7 @@ router.get(
       res.json(data);
     } catch (err) {
       console.error("Get all popups error:", err);
-      res.status(500).json({ error: "取得彈窗失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得彈窗失敗" });
     }
   },
 );
@@ -319,7 +320,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error("Create popup error:", err);
-      res.status(500).json({ error: "新增彈窗失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "新增彈窗失敗" });
     }
   },
 );
@@ -368,7 +369,7 @@ router.put(
 
       // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;db.one 0 列同樣 throw → 500
       const set = patchSet(updateData, SITE_POPUP_PATCH_COLS, 2);
-      if (!set) throw new Error("site_popups 更新:沒有任何欄位");
+      if (!set) throw new EmptyPatchError("site_popups 更新:沒有任何欄位");
       const data = await db.one(
         `UPDATE site_popups SET ${set.sql} WHERE popup_id = $1 RETURNING *`,
         [id, ...set.values],
@@ -376,7 +377,7 @@ router.put(
       res.json(data);
     } catch (err) {
       console.error("Update popup error:", err);
-      res.status(500).json({ error: "更新彈窗失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新彈窗失敗" });
     }
   },
 );
@@ -405,7 +406,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       console.error("Delete popup error:", err);
-      res.status(500).json({ error: "刪除彈窗失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除彈窗失敗" });
     }
   },
 );

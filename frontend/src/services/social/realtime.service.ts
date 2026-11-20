@@ -73,11 +73,16 @@ export function subscribeConversation(
   });
 }
 
-/** 一次訂閱多個對話（給全域通知用）*/
+/**
+ * 一次訂閱多個對話（給全域通知用）
+ * onUnknown:收到**不在清單裡**的對話事件(別人剛開給你的 DM、你剛被加進的群組)→ 呼叫端重抓對話清單
+ * (伺服器只推你是成員的對話,所以「不認得」= 清單過期;既有問題清單「新 DM 要等 60 秒輪詢」)。
+ */
 export function subscribeMany(
   conversationIds: string[],
   onMessage: NewMessageHandler,
   onResync?: () => void,
+  onUnknown?: (conversationId: string) => void,
 ): () => void {
   const c = client();
   if (!c) return () => {};
@@ -87,9 +92,14 @@ export function subscribeMany(
       onResync?.();
       return;
     }
-    if (event !== "new_message") return;
-    const m = data as ChatMessage | null;
-    if (m && ids.has(m.conversation_id)) onMessage(m);
+    if (event !== "new_message" && event !== "members_changed") return;
+    const cid = (data as { conversation_id?: string } | null)?.conversation_id;
+    if (!cid) return;
+    if (!ids.has(cid)) {
+      onUnknown?.(cid);
+      return;
+    }
+    if (event === "new_message") onMessage(data as ChatMessage);
   });
 }
 

@@ -64,7 +64,7 @@ export default defineCases("auth", [
     body: { username: "g3_future_admin", email: "g3.future.admin@example.test", password: "another-fake-pw" }, ignoreColumns: REGISTER_IGNORE },
   { name: "註冊 email 已存在 → 400", method: "POST", path: "/api/auth/register", body: { username: "zzz", email: "g3.login@example.test", password: "x" }, write: true, expectStatus: 400 },
   { name: "註冊 username 已存在 → 400", method: "POST", path: "/api/auth/register", body: { username: "g3_login", email: "g3.other@example.test", password: "x" }, write: true, expectStatus: 400 },
-  { name: "註冊 手機重複(UNIQUE)→ 500 註冊失敗", method: "POST", path: "/api/auth/register", body: { username: "g3_dup_phone", email: "g3.dup@example.test", password: "x", phoneNumber: "0911300001" }, write: true, expectStatus: 500 },
+  { name: "註冊 手機重複(UNIQUE)→ 500 註冊失敗", knownDiff: { id: "KD-20", reason: "P-22:唯一值重複 → 409(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, method: "POST", path: "/api/auth/register", body: { username: "g3_dup_phone", email: "g3.dup@example.test", password: "x", phoneNumber: "0911300001" }, write: true, expectStatus: 500 },
   { name: "註冊 缺欄位 → 400", method: "POST", path: "/api/auth/register", body: { email: "g3.x@example.test", password: "x" }, write: true, expectStatus: 400 },
 
   // ---- OAuth exchange ----

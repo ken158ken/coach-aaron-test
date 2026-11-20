@@ -20,6 +20,7 @@ import { db } from "../db/index.js";
 import { authenticateToken } from "../middleware/auth.js";
 import { logger } from "../utils/logger.js";
 import { getVapidPublicKey, isPushReady } from "../utils/notifications.js";
+import { dbErrorStatus } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -44,14 +45,14 @@ router.get(
            FROM notifications
           WHERE user_id = $1
             AND ($2::boolean IS NULL OR is_read = $2)
-          ORDER BY created_at DESC
+          ORDER BY created_at DESC, id DESC
           LIMIT $3`,
         [userId, isRead, limit],
       );
       res.json(rows);
     } catch (err) {
       logger.error("取得通知失敗", err as Error);
-      res.status(500).json({ error: "取得通知失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得通知失敗" });
     }
   },
 );
@@ -76,7 +77,7 @@ router.get(
       res.json({ count: count || 0 });
     } catch (err) {
       logger.error("取得未讀數失敗", err as Error);
-      res.status(500).json({ error: "取得未讀數失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得未讀數失敗" });
     }
   },
 );
@@ -96,7 +97,7 @@ router.post(
       res.json({ success: true });
     } catch (err) {
       logger.error("標記已讀失敗", err as Error);
-      res.status(500).json({ error: "標記已讀失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "標記已讀失敗" });
     }
   },
 );
@@ -115,7 +116,7 @@ router.post(
       res.json({ success: true });
     } catch (err) {
       logger.error("全部已讀失敗", err as Error);
-      res.status(500).json({ error: "全部已讀失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "全部已讀失敗" });
     }
   },
 );
@@ -132,7 +133,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       logger.error("刪除通知失敗", err as Error);
-      res.status(500).json({ error: "刪除通知失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除通知失敗" });
     }
   },
 );
@@ -225,7 +226,7 @@ router.post(
       res.json({ success: true });
     } catch (err) {
       logger.error("Push 訂閱失敗", err as Error);
-      res.status(500).json({ error: "Push 訂閱失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "Push 訂閱失敗" });
     }
   },
 );
@@ -249,7 +250,7 @@ router.post(
       res.json({ success: true });
     } catch (err) {
       logger.error("Push 取消訂閱失敗", err as Error);
-      res.status(500).json({ error: "Push 取消訂閱失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "Push 取消訂閱失敗" });
     }
   },
 );
@@ -271,7 +272,7 @@ router.get(
       res.json({ subscribed: (count || 0) > 0, enabled: isPushReady() });
     } catch (err) {
       logger.error("取得 push 狀態失敗", err as Error);
-      res.status(500).json({ error: "取得 push 狀態失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得 push 狀態失敗" });
     }
   },
 );

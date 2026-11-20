@@ -34,6 +34,7 @@ import {
 } from "../middleware/coachAuth.js";
 import { createNotification } from "../utils/notifications.js";
 import { logger } from "../utils/logger.js";
+import { dbErrorStatus, EmptyPatchError } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -376,7 +377,7 @@ router.get(
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
       logger.error("列出筆記本失敗", err as Error);
-      res.status(500).json({ error: "列出筆記本失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "列出筆記本失敗" });
     }
   },
 );
@@ -468,7 +469,7 @@ router.post(
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
       logger.error("建立筆記本失敗", err as Error);
-      res.status(500).json({ error: "建立筆記本失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "建立筆記本失敗" });
     }
   },
 );
@@ -508,7 +509,7 @@ router.delete(
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
       logger.error("刪除筆記本失敗", err as Error);
-      res.status(500).json({ error: "刪除筆記本失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除筆記本失敗" });
     }
   },
 );
@@ -591,7 +592,7 @@ router.patch(
       patch.updated_at = new Date().toISOString();
 
       const set = patchSet(patch, NOTEBOOK_PATCH_COLS, 2);
-      if (!set) throw new Error("更新筆記本:沒有任何欄位"); // 不會發生(至少有 updated_at)
+      if (!set) throw new EmptyPatchError("更新筆記本:沒有任何欄位"); // 不會發生(至少有 updated_at)
       let updated: NotebookRow;
       try {
         updated = await db.one<NotebookRow>(
@@ -625,7 +626,7 @@ router.patch(
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
       logger.error("更新筆記本失敗", err as Error);
-      res.status(500).json({ error: "更新筆記本失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新筆記本失敗" });
     }
   },
 );
@@ -668,7 +669,7 @@ router.get(
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
       logger.error("讀取頁面樹失敗", err as Error);
-      res.status(500).json({ error: "讀取頁面樹失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "讀取頁面樹失敗" });
     }
   },
 );
@@ -703,7 +704,7 @@ router.get(
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
       logger.error("讀取頁面失敗", err as Error);
-      res.status(500).json({ error: "讀取頁面失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "讀取頁面失敗" });
     }
   },
 );
@@ -767,7 +768,7 @@ router.post(
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
       logger.error("建立頁面失敗", err as Error);
-      res.status(500).json({ error: "建立頁面失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "建立頁面失敗" });
     }
   },
 );
@@ -866,7 +867,7 @@ router.patch(
           PAGE_PATCH_COLS,
           3,
         );
-        if (!set) throw new Error("更新頁面:沒有任何欄位"); // 不會發生(至少有 content)
+        if (!set) throw new EmptyPatchError("更新頁面:沒有任何欄位"); // 不會發生(至少有 content)
         const updated = await db.maybeOne(
           `UPDATE note_pages SET ${set.sql} WHERE id = $1 AND version = $2 RETURNING id, version, updated_at`,
           [id, version, ...set.values],
@@ -890,7 +891,7 @@ router.patch(
       }
 
       const set = patchSet({ ...meta, ...stamp }, PAGE_PATCH_COLS, 2);
-      if (!set) throw new Error("更新頁面:沒有任何欄位"); // 不會發生(至少有 updated_at)
+      if (!set) throw new EmptyPatchError("更新頁面:沒有任何欄位"); // 不會發生(至少有 updated_at)
       const updated = await db.one(
         `UPDATE note_pages SET ${set.sql} WHERE id = $1 RETURNING id, version, updated_at`,
         [id, ...set.values],
@@ -899,7 +900,7 @@ router.patch(
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
       logger.error("更新頁面失敗", err as Error);
-      res.status(500).json({ error: "更新頁面失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新頁面失敗" });
     }
   },
 );
@@ -965,7 +966,7 @@ router.post(
       try {
         movedSubtreePages = await db.tx(async (t) => {
           const set = patchSet(patch, PAGE_MOVE_COLS, 2);
-          if (!set) throw new Error("搬移頁面:沒有任何欄位"); // 不會發生
+          if (!set) throw new EmptyPatchError("搬移頁面:沒有任何欄位"); // 不會發生
           await t.query(`UPDATE note_pages SET ${set.sql} WHERE id = $1`, [id, ...set.values]);
 
           // 子樹 ancestors 前綴替換：[...舊前綴, id, ...尾段] → [...newAncestors, id, ...尾段]
@@ -997,7 +998,7 @@ router.post(
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
       logger.error("搬移頁面失敗", err as Error);
-      res.status(500).json({ error: "搬移頁面失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "搬移頁面失敗" });
     }
   },
 );
@@ -1026,7 +1027,7 @@ router.delete(
       // 本頁 + 子樹軟刪包成交易(規範 §6.5;兩步原本都 throw,正常路徑結果相同)
       await db.tx(async (t) => {
         const set = patchSet({ deleted_at: now, updated_by: req.user?.userId }, PAGE_DELETE_COLS, 2);
-        if (!set) throw new Error("刪除頁面:沒有任何欄位"); // 不會發生(至少有 deleted_at)
+        if (!set) throw new EmptyPatchError("刪除頁面:沒有任何欄位"); // 不會發生(至少有 deleted_at)
         await t.query(`UPDATE note_pages SET ${set.sql} WHERE id = $1`, [id, ...set.values]);
         await t.query(
           `UPDATE note_pages SET deleted_at = $2 WHERE ancestors @> $1::bigint[] AND deleted_at IS NULL`,
@@ -1037,7 +1038,7 @@ router.delete(
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
       logger.error("刪除頁面失敗", err as Error);
-      res.status(500).json({ error: "刪除頁面失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除頁面失敗" });
     }
   },
 );
@@ -1080,7 +1081,7 @@ router.post(
       res.status(201).json({ ok: true, granted: true });
     } catch (err) {
       logger.error("開通課程授權失敗", err as Error);
-      res.status(500).json({ error: "開通課程授權失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "開通課程授權失敗" });
     }
   },
 );

@@ -26,9 +26,11 @@ export default defineCases("courses", [
   { name: "新增評論 已評論過 → 更新", as: "member", method: "POST", path: "/api/courses/1/reviews", body: { rating: 4, comment: "改評語\n第二行" }, write: true },
   { name: "新增評論 已評論過 → 更新(清空評語)", as: "member2", method: "POST", path: "/api/courses/3/reviews", body: { rating: 5, comment: "" }, write: true },
   {
-    name: "新增評論 新評論(user_course_id NOT NULL → 既有 bug 500)", as: "member", method: "POST", path: "/api/courses/2/reviews",
+    name: "新增評論 新評論(user_course_id NOT NULL → 既有 bug 500)", knownDiff: { id: "KD-22", reason: "P-18:帶入有效購買紀錄的 user_course_id → 200(舊:user_course_id NOT NULL 沒給 → 23502 → 500)" }, as: "member", method: "POST", path: "/api/courses/2/reviews",
     body: { rating: 5, comment: "好課" }, write: true, expectStatus: 500,
   },
+  { name: "新增評論 沒有購買紀錄 → 403", knownDiff: { id: "KD-22", reason: "P-18:沒有有效購買紀錄 → 403(舊:新評論一律 23502 → 500)" }, as: "member2", method: "POST", path: "/api/courses/1/reviews",
+    body: { rating: 4, comment: "沒買" }, write: true, expectStatus: 500 },
   { name: "新增評論 評分不合法 → 400", as: "member", method: "POST", path: "/api/courses/1/reviews", body: { rating: 9 }, write: true, expectStatus: 400 },
   { name: "新增評論 id 不合法 → 400", as: "member", method: "POST", path: "/api/courses/0/reviews", body: { rating: 3 }, write: true, expectStatus: 400 },
   { name: "新增評論 評語含 script(消毒後更新)", as: "member", method: "POST", path: "/api/courses/1/reviews", body: { rating: 3, comment: "<script>alert(1)</script>" }, write: true },
@@ -54,8 +56,8 @@ export default defineCases("courses", [
       faq_en: [],
     },
   },
-  { name: "新增課程 缺 course_title → 500(NOT NULL)", as: "admin", method: "POST", path: "/api/courses", body: { course_slug: "x" }, write: true, expectStatus: 500 },
-  { name: "新增課程 status 不合法 → 500(CHECK)", as: "admin", method: "POST", path: "/api/courses", body: { course_title: "x", status: "weird" }, write: true, expectStatus: 500 },
+  { name: "新增課程 缺 course_title → 500(NOT NULL)", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "POST", path: "/api/courses", body: { course_slug: "x" }, write: true, expectStatus: 500 },
+  { name: "新增課程 status 不合法 → 500(CHECK)", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "POST", path: "/api/courses", body: { course_title: "x", status: "weird" }, write: true, expectStatus: 500 },
   { name: "新增課程 封面網址不合法 → 400", as: "admin", method: "POST", path: "/api/courses", body: { course_title: "x", course_thumbnail_url: "https://evil.example.test/a.png" }, write: true, expectStatus: 400 },
   { name: "新增課程 AEO 型別錯 → 400", as: "admin", method: "POST", path: "/api/courses", body: { course_title: "x", key_points: "not-array" }, write: true, expectStatus: 400 },
 
@@ -66,21 +68,24 @@ export default defineCases("courses", [
   { name: "更新課程 換封面(Cloudinary)+ 清 banner", as: "admin", method: "PUT", path: "/api/courses/1", body: { course_thumbnail_url: "https://res.cloudinary.com/demo/n.jpg", course_banner_url: null }, write: true },
   { name: "更新課程 內文 HTML", as: "admin", method: "PUT", path: "/api/courses/4", body: { course_content: "<p>新內文</p>" }, write: true },
   { name: "更新課程 封面網址不合法 → 400", as: "admin", method: "PUT", path: "/api/courses/1", body: { course_banner_url: "https://evil.example.test/a.png" }, write: true, expectStatus: 400 },
-  { name: "更新課程 空本體 → 500", as: "admin", method: "PUT", path: "/api/courses/1", body: {}, write: true, expectStatus: 500 },
-  { name: "更新課程 只給不認得的欄位 → 500", as: "admin", method: "PUT", path: "/api/courses/1", body: { total_enrolled: 9 }, write: true, expectStatus: 500 },
-  { name: "更新課程 不存在 → 500", as: "admin", method: "PUT", path: "/api/courses/99999", body: { course_title: "x" }, write: true, expectStatus: 500 },
-  { name: "更新課程 id 格式錯 → 500", as: "admin", method: "PUT", path: "/api/courses/abc", body: { course_title: "x" }, write: true, expectStatus: 500 },
+  { name: "更新課程 空本體 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "PUT", path: "/api/courses/1", body: {}, write: true, expectStatus: 500 },
+  { name: "更新課程 只給不認得的欄位 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "PUT", path: "/api/courses/1", body: { total_enrolled: 9 }, write: true, expectStatus: 500 },
+  { name: "更新課程 不存在 → 500", knownDiff: { id: "KD-20", reason: "P-22:要更新 / 刪除的列不存在 → 404(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "PUT", path: "/api/courses/99999", body: { course_title: "x" }, write: true, expectStatus: 500 },
+  { name: "更新課程 id 格式錯 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "PUT", path: "/api/courses/abc", body: { course_title: "x" }, write: true, expectStatus: 500 },
   { name: "更新課程 會員 → 403", as: "member", method: "PUT", path: "/api/courses/1", body: { course_title: "x" }, write: true, expectStatus: 403 },
 
-  // ---- check-slug:路由順序在 /:id 之後 → 實際被 GET /:id 接走(既有行為,兩邊相同)----
-  { name: "check-slug(被 /:id 接走 → 404)", as: "admin", method: "GET", path: "/api/courses/check-slug?slug=fitness-beginner", expectStatus: 404 },
-  { name: "check-slug 排除自己(被 /:id 接走 → 404)", as: "admin", method: "GET", path: "/api/courses/check-slug?slug=fitness-beginner&excludeId=1", expectStatus: 404 },
+  // ---- check-slug:KD-15(P-11)路由移到 /:id 之前;舊程式被 GET /:id 接走 → 404 ----
+  { name: "check-slug(被 /:id 接走 → 404)", knownDiff: { id: "KD-15", reason: "P-10 / P-11:check-slug 移到 /:identifier、/:id 之前,舊被當成 slug / id 查 → 404;新回 {exists}" }, as: "admin", method: "GET", path: "/api/courses/check-slug?slug=fitness-beginner", expectStatus: 404 },
+  { name: "check-slug 排除自己(被 /:id 接走 → 404)", knownDiff: { id: "KD-15", reason: "P-10 / P-11:check-slug 移到 /:identifier、/:id 之前,舊被當成 slug / id 查 → 404;新回 {exists}" }, as: "admin", method: "GET", path: "/api/courses/check-slug?slug=fitness-beginner&excludeId=1", expectStatus: 404 },
+  { name: "check-slug 可用的 slug", knownDiff: { id: "KD-15", reason: "P-11:check-slug 移到 /:id 之前" }, as: "admin", method: "GET", path: "/api/courses/check-slug?slug=no-such-course-slug", expectStatus: 404 },
+  { name: "check-slug 非管理員 → 403", knownDiff: { id: "KD-15", reason: "P-11:check-slug 移到 /:id 之前(requireAdmin 生效)" }, as: "member", method: "GET", path: "/api/courses/check-slug?slug=fitness-beginner", expectStatus: 404 },
+  { name: "check-slug 缺 slug → 400", knownDiff: { id: "KD-15", reason: "P-11:check-slug 移到 /:id 之前" }, as: "admin", method: "GET", path: "/api/courses/check-slug", expectStatus: 404 },
 
   // ---- 刪除 ----
   { name: "刪除課程 已發佈", as: "admin", method: "DELETE", path: "/api/courses/5", write: true },
   { name: "刪除課程 草稿", as: "admin", method: "DELETE", path: "/api/courses/4", write: true },
   { name: "刪除課程 不存在(0 列仍成功)", as: "admin", method: "DELETE", path: "/api/courses/99999", write: true },
-  { name: "刪除課程 id 格式錯 → 500", as: "admin", method: "DELETE", path: "/api/courses/abc", write: true, expectStatus: 500 },
+  { name: "刪除課程 id 格式錯 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "DELETE", path: "/api/courses/abc", write: true, expectStatus: 500 },
 
   // ---- 不碰 DB 的兩個端點(上傳成功路徑檔名含亂數、網址含各自閘道埠 → 只測錯誤分支;check-image-url 對外連線被擋)----
   { name: "上傳課程圖 無效 data URL → 400", as: "admin", method: "POST", path: "/api/courses/upload-image", body: { image: "x" }, write: true, expectStatus: 400 },

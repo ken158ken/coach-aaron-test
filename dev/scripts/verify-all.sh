@@ -46,6 +46,7 @@ step "即時通訊測試(test:realtime:hub / 信封 / 兩行程藍綠 / 安全)"
 step "前端即時連線用戶端測試(frontend test:realtime)" npm --prefix ../frontend run --silent test:realtime
 step "檔案儲存測試(test:storage:路徑安全 / /media 供應 / KD-12、KD-13 / 切換日工具)" npm run --silent test:storage
 step "schema baseline 與雲端結構同步(make-baseline --check)" bash "$DEV_DIR/scripts/make-baseline.sh" --check
+step "既有問題修正的大資料量 / 平手順序測試(test:fixes:KD-16~19、KD-23)" npm run --silent test:fixes
 step "Supabase 不得重新引入(check-no-supabase,含 self-test)" bash -c "node ../scripts/check-no-supabase.mjs --self-test && node ../scripts/check-no-supabase.mjs"
 step "SQL 拼接檢查器 self-test" node ../scripts/check-db-calls.mjs --self-test
 step "改寫進度 + SQL 拼接檢查(check:db --strict)" node ../scripts/check-db-calls.mjs --strict

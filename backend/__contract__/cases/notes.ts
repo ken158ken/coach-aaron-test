@@ -130,7 +130,7 @@ export default defineCases("notes", [
   { name: "開通課程(新)", as: "coach", method: "POST", path: "/api/notes/admin/grant-course", body: { userId: 4, courseId: 1 }, write: true, expectStatus: 201 },
   { name: "開通課程(重新啟用)", as: "admin", method: "POST", path: "/api/notes/admin/grant-course", body: { userId: 9, courseId: 1 }, write: true },
   { name: "開通課程 缺欄 → 400", as: "coach", method: "POST", path: "/api/notes/admin/grant-course", body: { userId: 4 }, write: true, expectStatus: 400 },
-  { name: "開通課程 不存在的課(FK)→ 500", as: "coach", method: "POST", path: "/api/notes/admin/grant-course",
+  { name: "開通課程 不存在的課(FK)→ 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "coach", method: "POST", path: "/api/notes/admin/grant-course",
     body: { userId: 4, courseId: 999 }, write: true, expectStatus: 500 },
   { name: "開通課程 會員 → 403", as: "member", method: "POST", path: "/api/notes/admin/grant-course", body: { userId: 3, courseId: 3 }, write: true, expectStatus: 403 },
 ]);

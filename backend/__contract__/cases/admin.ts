@@ -32,13 +32,13 @@ export default defineCases("admin", [
   { name: "訂單列表 status 無此值", as: "admin", method: "GET", path: "/api/admin/orders?status=nope" },
   { name: "更新訂單 paid(寫入 paid_at)", as: "admin", method: "PUT", path: "/api/admin/orders/2", body: { status: "paid", notes: null }, write: true },
   { name: "更新訂單 只改 notes", as: "admin", method: "PUT", path: "/api/admin/orders/3", body: { notes: "改備註" }, write: true },
-  { name: "更新訂單 空本體 → 500", as: "admin", method: "PUT", path: "/api/admin/orders/3", body: {}, write: true, expectStatus: 500 },
-  { name: "更新訂單 不存在 → 500", as: "admin", method: "PUT", path: "/api/admin/orders/99999", body: { notes: "x" }, write: true, expectStatus: 500 },
+  { name: "更新訂單 空本體 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "PUT", path: "/api/admin/orders/3", body: {}, write: true, expectStatus: 500 },
+  { name: "更新訂單 不存在 → 500", knownDiff: { id: "KD-20", reason: "P-22:要更新 / 刪除的列不存在 → 404(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "PUT", path: "/api/admin/orders/99999", body: { notes: "x" }, write: true, expectStatus: 500 },
 
   // ---- 會員更新 / 軟刪除 ----
   { name: "更新會員 停用 + 改名", as: "admin", method: "PUT", path: "/api/admin/users/10", body: { isActive: false, displayName: "Lee(停用)" }, write: true },
   { name: "更新會員 display_name 設 null", as: "admin", method: "PUT", path: "/api/admin/users/9", body: { displayName: null }, write: true },
-  { name: "更新會員 id 非數字 → 500", as: "admin", method: "PUT", path: "/api/admin/users/abc", body: { isActive: true }, write: true, expectStatus: 500 },
+  { name: "更新會員 id 非數字 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "PUT", path: "/api/admin/users/abc", body: { isActive: true }, write: true, expectStatus: 500 },
   { name: "軟刪除會員", as: "admin", method: "DELETE", path: "/api/admin/users/11", write: true },
 
   // ---- 白名單 ----

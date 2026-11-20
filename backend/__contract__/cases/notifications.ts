@@ -10,7 +10,7 @@ export default defineCases("notifications", [
   { name: "通知列表 status 其他值 = 不過濾", as: "member", method: "GET", path: "/api/notifications?status=xyz&limit=3" },
   { name: "通知列表 limit 超過 100 被夾住", as: "coach", method: "GET", path: "/api/notifications?limit=500" },
   { name: "通知列表 limit 非數字 → 20", as: "member", method: "GET", path: "/api/notifications?limit=abc" },
-  { name: "通知列表 limit 負數 → 500", as: "member", method: "GET", path: "/api/notifications?limit=-3", expectStatus: 500 },
+  { name: "通知列表 limit 負數 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "member", method: "GET", path: "/api/notifications?limit=-3", expectStatus: 500 },
   { name: "通知列表 沒資料", as: "empty", method: "GET", path: "/api/notifications" },
   { name: "通知列表 未登入 → 401", method: "GET", path: "/api/notifications", expectStatus: 401 },
 
@@ -21,12 +21,12 @@ export default defineCases("notifications", [
   // ---- 標已讀 / 全部已讀 / 刪除 ----
   { name: "標記單筆已讀", as: "member", method: "POST", path: "/api/notifications/1/read", write: true },
   { name: "標記單筆已讀 別人的(0 列,仍 success)", as: "member", method: "POST", path: "/api/notifications/3/read", write: true },
-  { name: "標記單筆已讀 id 非數字 → 500", as: "member", method: "POST", path: "/api/notifications/abc/read", write: true, expectStatus: 500 },
+  { name: "標記單筆已讀 id 非數字 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "member", method: "POST", path: "/api/notifications/abc/read", write: true, expectStatus: 500 },
   { name: "全部已讀", as: "member", method: "POST", path: "/api/notifications/read-all", write: true },
   { name: "全部已讀 沒資料", as: "empty", method: "POST", path: "/api/notifications/read-all", write: true },
   { name: "刪除通知", as: "member", method: "DELETE", path: "/api/notifications/2", write: true },
   { name: "刪除通知 別人的(0 列,仍 success)", as: "member", method: "DELETE", path: "/api/notifications/4", write: true },
-  { name: "刪除通知 id 非數字 → 500", as: "member", method: "DELETE", path: "/api/notifications/abc", write: true, expectStatus: 500 },
+  { name: "刪除通知 id 非數字 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "member", method: "DELETE", path: "/api/notifications/abc", write: true, expectStatus: 500 },
 
   // ---- Push ----
   { name: "push public-key(未設定 VAPID)", method: "GET", path: "/api/notifications/push/public-key" },
