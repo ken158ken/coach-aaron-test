@@ -11,7 +11,7 @@
 
 import jwt from "jsonwebtoken";
 import { Response } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db } from "../db/index.js";
 import { logger } from "./logger.js";
 
 /**
@@ -136,12 +136,11 @@ export function setAuthCookie(
  */
 export async function checkIsAdmin(email: string): Promise<boolean> {
   try {
-    const { data } = await supabaseAdmin
-      .from("admin_whitelist")
-      .select("*")
-      .eq("email", email)
-      .eq("is_active", true)
-      .single();
+    // 舊程式 `.single()` 不看 error:0 列 / 多列 / 失敗 都 = false(失敗由下面的 catch 接)
+    const data = await db.maybeOne(
+      `SELECT * FROM admin_whitelist WHERE email = $1 AND is_active = true`,
+      [email ?? null],
+    );
     return !!data;
   } catch {
     return false;
@@ -160,22 +159,18 @@ export async function findUserBySocialAccount(
   providerUserId: string,
 ): Promise<Record<string, unknown> | null> {
   try {
-    const { data: socialAccount } = await supabaseAdmin
-      .from("user_social_accounts")
-      .select("user_id")
-      .eq("provider", provider)
-      .eq("provider_user_id", providerUserId)
-      .single();
+    // 舊程式兩條 `.single()` 都不看 error:查不到 / 失敗 = null(失敗由下面的 catch 接)
+    const socialAccount = await db.maybeOne<{ user_id: number }>(
+      `SELECT user_id FROM user_social_accounts WHERE provider = $1 AND provider_user_id = $2`,
+      [provider ?? null, providerUserId ?? null],
+    );
 
     if (!socialAccount) return null;
 
-    const { data: user } = await supabaseAdmin
-      .from("users")
-      .select("*")
-      .eq("user_id", socialAccount.user_id)
-      .eq("is_active", true)
-      .is("deleted_at", null)
-      .single();
+    const user = await db.maybeOne(
+      `SELECT * FROM users WHERE user_id = $1 AND is_active = true AND deleted_at IS NULL`,
+      [socialAccount.user_id],
+    );
 
     return user;
   } catch {
@@ -193,13 +188,10 @@ export async function findUserByEmail(
   email: string,
 ): Promise<Record<string, unknown> | null> {
   try {
-    const { data } = await supabaseAdmin
-      .from("users")
-      .select("*")
-      .eq("email", email)
-      .eq("is_active", true)
-      .is("deleted_at", null)
-      .single();
+    const data = await db.maybeOne(
+      `SELECT * FROM users WHERE email = $1 AND is_active = true AND deleted_at IS NULL`,
+      [email ?? null],
+    );
     return data;
   } catch {
     return null;
@@ -221,26 +213,26 @@ export async function createUserFromSocial(
       profile.email?.split("@")[0] ||
       `user_${Date.now()}`;
 
-    const { data, error } = await supabaseAdmin
-      .from("users")
-      .insert({
-        username,
-        email:
+    let data: Record<string, unknown>;
+    try {
+      data = await db.one(
+        `INSERT INTO users (username, email, password_hash, display_name, avatar_url, email_verified, auth_provider)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING *`,
+        [
+          username,
           profile.email ||
-          `${profile.provider}_${profile.providerUserId}@oauth.local`,
-        password_hash: "", // 社交登入不需要密碼
-        display_name: profile.displayName || username,
-        avatar_url: profile.avatarUrl || null,
-        // 註：users.sex 欄位已於 migration 025 移除，這裡不可再帶（會 42703 導致註冊失敗）
-        email_verified:
+            `${profile.provider}_${profile.providerUserId}@oauth.local`,
+          "", // 社交登入不需要密碼
+          profile.displayName || username,
+          profile.avatarUrl || null,
+          // 註：users.sex 欄位已於 migration 025 移除，這裡不可再帶（會 42703 導致註冊失敗）
           profile.provider === "google" && profile.googleEmailVerified === true,
-        auth_provider: profile.provider,
-      })
-      .select()
-      .single();
-
-    if (error) {
-      logger.error("建立社交使用者失敗", error as unknown as Error, {
+          profile.provider,
+        ],
+      );
+    } catch (error) {
+      logger.error("建立社交使用者失敗", error as Error, {
         provider: profile.provider,
         email: profile.email,
       });
@@ -250,10 +242,7 @@ export async function createUserFromSocial(
     // 為新使用者建立所有課程的售價可見性記錄（預設 false）
     if (data?.user_id) {
       try {
-        const { data: allCourses } = await supabaseAdmin
-          .from("courses")
-          .select("course_id")
-          .is("deleted_at", null);
+        const allCourses = await db.many<{ course_id: number }>(`SELECT course_id FROM courses WHERE deleted_at IS NULL`);
 
         if (allCourses && allCourses.length > 0) {
           const rows = allCourses.map((c: { course_id: number }) => ({
@@ -261,9 +250,14 @@ export async function createUserFromSocial(
             course_id: c.course_id,
             show_price: false,
           }));
-          await supabaseAdmin
-            .from("user_course_price_visibility")
-            .upsert(rows, { onConflict: "user_id,course_id" });
+          await db.query(
+            `INSERT INTO user_course_price_visibility (user_id, course_id, show_price)
+             SELECT user_id, course_id, show_price
+               FROM json_populate_recordset(null::user_course_price_visibility, $1::json)
+             ON CONFLICT (user_id, course_id) DO UPDATE
+               SET user_id = EXCLUDED.user_id, course_id = EXCLUDED.course_id, show_price = EXCLUDED.show_price`,
+            [db.json(rows)],
+          );
         }
       } catch (visErr) {
         logger.error("建立售價可見性記錄失敗（OAuth）", visErr as Error);
@@ -315,14 +309,40 @@ export async function upsertSocialAccount(
       last_login_at: new Date().toISOString(),
     };
 
-    const { error } = await supabaseAdmin
-      .from("user_social_accounts")
-      .upsert(record, {
-        onConflict: "user_id,provider",
-      });
-
-    if (error) {
-      logger.error("Upsert 社交帳號失敗", error as unknown as Error, {
+    // .upsert(record, { onConflict: "user_id,provider" }):DO UPDATE SET = record 給的每一欄(規範 §6.3)
+    try {
+      await db.query(
+        `INSERT INTO user_social_accounts (
+           user_id, provider, provider_user_id, provider_email, provider_display_name, provider_avatar_url,
+           google_given_name, google_family_name, google_locale, google_email_verified, google_hd,
+           line_status_message, line_picture_url,
+           access_token, refresh_token, token_expires_at, id_token,
+           raw_profile, last_login_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19)
+         ON CONFLICT (user_id, provider) DO UPDATE SET
+           user_id = EXCLUDED.user_id, provider = EXCLUDED.provider, provider_user_id = EXCLUDED.provider_user_id,
+           provider_email = EXCLUDED.provider_email, provider_display_name = EXCLUDED.provider_display_name,
+           provider_avatar_url = EXCLUDED.provider_avatar_url,
+           google_given_name = EXCLUDED.google_given_name, google_family_name = EXCLUDED.google_family_name,
+           google_locale = EXCLUDED.google_locale, google_email_verified = EXCLUDED.google_email_verified,
+           google_hd = EXCLUDED.google_hd,
+           line_status_message = EXCLUDED.line_status_message, line_picture_url = EXCLUDED.line_picture_url,
+           access_token = EXCLUDED.access_token, refresh_token = EXCLUDED.refresh_token,
+           token_expires_at = EXCLUDED.token_expires_at, id_token = EXCLUDED.id_token,
+           raw_profile = EXCLUDED.raw_profile, last_login_at = EXCLUDED.last_login_at`,
+        [
+          record.user_id, record.provider, record.provider_user_id, record.provider_email,
+          record.provider_display_name, record.provider_avatar_url,
+          record.google_given_name, record.google_family_name, record.google_locale,
+          record.google_email_verified, record.google_hd,
+          record.line_status_message, record.line_picture_url,
+          record.access_token, record.refresh_token, record.token_expires_at, record.id_token,
+          record.raw_profile === null ? null : db.json(record.raw_profile),
+          record.last_login_at,
+        ],
+      );
+    } catch (error) {
+      logger.error("Upsert 社交帳號失敗", error as Error, {
         userId,
         provider: profile.provider,
       });
@@ -344,16 +364,17 @@ export async function updateAuthProvider(
 ): Promise<void> {
   try {
     // 查詢該使用者已綁定的社交帳號數量
-    const { data: socialAccounts } = await supabaseAdmin
-      .from("user_social_accounts")
-      .select("provider")
-      .eq("user_id", userId);
+    // 舊程式兩條都不看 error:失敗 = 0 個社群帳號 / 沒有使用者資料
+    const socialAccounts = await db
+      .many<{ provider: string }>(`SELECT provider FROM user_social_accounts WHERE user_id = $1`, [userId])
+      .catch(() => null);
 
-    const { data: user } = await supabaseAdmin
-      .from("users")
-      .select("password_hash, auth_provider")
-      .eq("user_id", userId)
-      .single();
+    const user = await db
+      .maybeOne<{ password_hash: string | null; auth_provider: string | null }>(
+        `SELECT password_hash, auth_provider FROM users WHERE user_id = $1`,
+        [userId],
+      )
+      .catch(() => null);
 
     let authProvider = provider;
     const hasPassword = user?.password_hash && user.password_hash.length > 0;
@@ -364,10 +385,7 @@ export async function updateAuthProvider(
       authProvider = "multiple";
     }
 
-    await supabaseAdmin
-      .from("users")
-      .update({ auth_provider: authProvider })
-      .eq("user_id", userId);
+    await db.query(`UPDATE users SET auth_provider = $2 WHERE user_id = $1`, [userId, authProvider]);
   } catch (err) {
     logger.error("更新 auth_provider 失敗", err as Error, { userId });
   }
@@ -406,10 +424,10 @@ export async function handleSocialLogin(
       });
 
       await upsertSocialAccount(user.user_id as number, profile);
-      await supabaseAdmin
-        .from("users")
-        .update({ last_login_at: new Date().toISOString() })
-        .eq("user_id", user.user_id);
+      // 舊程式不看 error:更新失敗不影響登入
+      await db
+        .query(`UPDATE users SET last_login_at = $2 WHERE user_id = $1`, [user.user_id, new Date().toISOString()])
+        .catch(() => undefined);
     } else if (profile.email) {
       // Step 2: 尋找相同 Email 的使用者
       user = await findUserByEmail(profile.email);
@@ -439,10 +457,10 @@ export async function handleSocialLogin(
 
         await upsertSocialAccount(user.user_id as number, profile);
         await updateAuthProvider(user.user_id as number, profile.provider);
-        await supabaseAdmin
-          .from("users")
-          .update({ last_login_at: new Date().toISOString() })
-          .eq("user_id", user.user_id);
+        // 舊程式不看 error:更新失敗不影響登入
+        await db
+          .query(`UPDATE users SET last_login_at = $2 WHERE user_id = $1`, [user.user_id, new Date().toISOString()])
+          .catch(() => undefined);
       }
     }
 

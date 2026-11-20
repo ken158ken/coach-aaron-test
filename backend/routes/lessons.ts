@@ -15,7 +15,7 @@
  */
 
 import express, { Request, Response, Router } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db, patchSet, badInputAsNull } from "../db/index.js";
 import { authenticateToken, requireAdmin } from "../middleware/auth.js";
 import { logger } from "../utils/logger.js";
 import {
@@ -34,22 +34,28 @@ import { uploadBase64AsTemp } from "./uploads.js";
 
 const router: Router = express.Router();
 
+/** PUT 可更新的欄位(patchSet 白名單 = UpdateRow 的鍵) */
+const LESSON_PATCH_COLS = [
+  "title", "title_en", "description", "description_en", "loom_id", "loom_url", "thumbnail_url",
+  "category", "category_en", "keywords", "duration_seconds", "sort_order", "is_published",
+  "transcript", "transcript_lang",
+] as const;
+
+/** transcript 是 jsonb:null → SQL NULL(PostgREST 對 JSON null 也是寫 NULL,不是 jsonb 'null') */
+const transcriptParam = (t: TranscriptEntry[] | null) => (t === null ? null : db.json(t));
+
 // ===== 公開 API =====
 
 /** GET /api/lessons */
 router.get("/", async (_req: Request, res: Response): Promise<void> => {
   try {
-    const { data, error } = await supabaseAdmin
-      .from("lesson_videos")
-      .select(
-        "id, title, title_en, description, description_en, provider, loom_id, thumbnail_url, category, category_en, keywords, duration_seconds, view_count, sort_order, created_at",
-      )
-      .eq("is_published", true)
-      .is("deleted_at", null)
-      .order("sort_order", { ascending: true })
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-    res.json(data || []);
+    const rows = await db.many(
+      `SELECT id, title, title_en, description, description_en, provider, loom_id, thumbnail_url, category, category_en, keywords, duration_seconds, view_count, sort_order, created_at
+         FROM lesson_videos
+        WHERE is_published = true AND deleted_at IS NULL
+        ORDER BY sort_order ASC, created_at DESC`,
+    );
+    res.json(rows);
   } catch (err) {
     logger.error("取得教學影片列表失敗", err as Error);
     res.status(500).json({ error: "取得教學影片失敗" });
@@ -64,22 +70,22 @@ router.get("/:id", async (req: Request, res: Response): Promise<void> => {
       res.status(400).json({ error: "id 不合法" });
       return;
     }
-    const { data, error } = await supabaseAdmin
-      .from("lesson_videos")
-      .select("*")
-      .eq("id", id)
-      .eq("is_published", true)
-      .is("deleted_at", null)
-      .single();
-    if (error || !data) {
+    const data = await badInputAsNull(
+      db.maybeOne<{ view_count: number | null }>(
+        `SELECT * FROM lesson_videos WHERE id = $1 AND is_published = true AND deleted_at IS NULL`,
+        [id],
+      ),
+    );
+    if (!data) {
       res.status(404).json({ error: "影片不存在" });
       return;
     }
     // 累計 view（不阻擋回應）
-    void supabaseAdmin
-      .from("lesson_videos")
-      .update({ view_count: (data.view_count || 0) + 1 })
-      .eq("id", id);
+    // 刻意差異 KD-G3-01:舊程式 `void supabaseAdmin…update()` 從未 await / then,
+    // postgrest-js 的查詢是 lazy 的 → 這條 UPDATE 從來沒送出,view_count 永遠不變。這裡真的寫入。
+    db.query(`UPDATE lesson_videos SET view_count = $2 WHERE id = $1`, [id, (data.view_count || 0) + 1]).catch(
+      (e) => logger.error("累計教學影片觀看數失敗", e as Error, { lessonId: id }),
+    );
     res.json(data);
   } catch (err) {
     logger.error("取得教學影片失敗", err as Error);
@@ -96,14 +102,10 @@ router.get(
   requireAdmin,
   async (_req: Request, res: Response): Promise<void> => {
     try {
-      const { data, error } = await supabaseAdmin
-        .from("lesson_videos")
-        .select("*")
-        .is("deleted_at", null)
-        .order("sort_order", { ascending: true })
-        .order("created_at", { ascending: false });
-      if (error) throw error;
-      res.json(data || []);
+      const rows = await db.many(
+        `SELECT * FROM lesson_videos WHERE deleted_at IS NULL ORDER BY sort_order ASC, created_at DESC`,
+      );
+      res.json(rows);
     } catch (err) {
       logger.error("admin 取得教學影片失敗", err as Error);
       res.status(500).json({ error: "取得教學影片失敗" });
@@ -230,12 +232,15 @@ router.post(
         transcript_lang: body.transcript_lang || "zh-TW",
       };
 
-      const { data, error } = await supabaseAdmin
-        .from("lesson_videos")
-        .insert(row)
-        .select()
-        .single();
-      if (error) throw error;
+      const data = await db.one<{ id: number; thumbnail_url: string | null | undefined } & Record<string, unknown>>(
+        `INSERT INTO lesson_videos (title, title_en, description, description_en, provider, loom_id, loom_url, thumbnail_url,
+                                    category, category_en, keywords, duration_seconds, sort_order, is_published, transcript, transcript_lang)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16)
+         RETURNING *`,
+        [row.title, row.title_en, row.description, row.description_en, row.provider, row.loom_id, row.loom_url, row.thumbnail_url,
+          row.category, row.category_en, row.keywords, row.duration_seconds, row.sort_order, row.is_published,
+          transcriptParam(row.transcript), row.transcript_lang],
+      );
 
       // 拿到 id 後把暫存縮圖搬到 `{id}/` 正式路徑
       if (data?.id) {
@@ -247,10 +252,7 @@ router.post(
             kind: "thumb",
           });
           if (finalUrl !== data.thumbnail_url) {
-            await supabaseAdmin
-              .from("lesson_videos")
-              .update({ thumbnail_url: finalUrl })
-              .eq("id", data.id);
+            await db.query(`UPDATE lesson_videos SET thumbnail_url = $2 WHERE id = $1`, [data.id, finalUrl]);
             data.thumbnail_url = finalUrl;
           }
         } catch (imgErr) {
@@ -288,11 +290,10 @@ router.put(
       ) {
         // 寬限舊資料：新驗證上線前存的任意外站網址，只要「沒有改動」就放行，
         // 否則舊 lesson 連改標題都會被縮圖驗證卡死
-        const { data: existing } = await supabaseAdmin
-          .from("lesson_videos")
-          .select("thumbnail_url")
-          .eq("id", id)
-          .single();
+        const existing = await db.maybeOne<{ thumbnail_url: string | null }>(
+          `SELECT thumbnail_url FROM lesson_videos WHERE id = $1`,
+          [id],
+        );
         if (body.thumbnail_url !== existing?.thumbnail_url) {
           res.status(400).json({ error: imageUrlErrorMessage("影片縮圖") });
           return;
@@ -352,11 +353,10 @@ router.put(
       if (needsThumbnail) {
         let urlToUse = loomUrlForMeta;
         if (!urlToUse) {
-          const { data: cur } = await supabaseAdmin
-            .from("lesson_videos")
-            .select("loom_url")
-            .eq("id", id)
-            .single();
+          const cur = await db.maybeOne<{ loom_url: string | null }>(
+            `SELECT loom_url FROM lesson_videos WHERE id = $1`,
+            [id],
+          );
           urlToUse = cur?.loom_url || null;
         }
         if (urlToUse) {
@@ -380,11 +380,10 @@ router.put(
       ) {
         // 拿 loom id 給 fetch 用：優先用 update 中的新 id，否則撈舊的
         if (!loomIdForFetch) {
-          const { data: cur } = await supabaseAdmin
-            .from("lesson_videos")
-            .select("loom_id")
-            .eq("id", id)
-            .single();
+          const cur = await db.maybeOne<{ loom_id: string | null }>(
+            `SELECT loom_id FROM lesson_videos WHERE id = $1`,
+            [id],
+          );
           loomIdForFetch = cur?.loom_id || null;
         }
         update.transcript = await resolveTranscript(loomIdForFetch || "", body);
@@ -394,11 +393,10 @@ router.put(
       let previousThumbnail: string | null = null;
       const thumbnailChanged = update.thumbnail_url !== undefined;
       if (thumbnailChanged) {
-        const { data: prev } = await supabaseAdmin
-          .from("lesson_videos")
-          .select("thumbnail_url")
-          .eq("id", id)
-          .single();
+        const prev = await db.maybeOne<{ thumbnail_url: string | null }>(
+          `SELECT thumbnail_url FROM lesson_videos WHERE id = $1`,
+          [id],
+        );
         previousThumbnail = prev?.thumbnail_url ?? null;
 
         update.thumbnail_url = (await finalizeImageUrl({
@@ -409,13 +407,14 @@ router.put(
         })) as string | null;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("lesson_videos")
-        .update(update)
-        .eq("id", id)
-        .select()
-        .single();
-      if (error) throw error;
+      // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;這裡同樣 throw → 500
+      const set = patchSet(
+        { ...update, transcript: update.transcript === undefined ? undefined : transcriptParam(update.transcript) },
+        LESSON_PATCH_COLS,
+        2,
+      );
+      if (!set) throw new Error("更新教學影片:沒有任何欄位");
+      const data = await db.one(`UPDATE lesson_videos SET ${set.sql} WHERE id = $1 RETURNING *`, [id, ...set.values]);
 
       if (thumbnailChanged) {
         await replaceCleanup(previousThumbnail, update.thumbnail_url);
@@ -441,11 +440,7 @@ router.delete(
         res.status(400).json({ error: "id 不合法" });
         return;
       }
-      const { error } = await supabaseAdmin
-        .from("lesson_videos")
-        .update({ deleted_at: new Date().toISOString() })
-        .eq("id", id);
-      if (error) throw error;
+      await db.query(`UPDATE lesson_videos SET deleted_at = $2 WHERE id = $1`, [id, new Date().toISOString()]);
       res.json({ success: true });
     } catch (err) {
       logger.error("刪除教學影片失敗", err as Error);

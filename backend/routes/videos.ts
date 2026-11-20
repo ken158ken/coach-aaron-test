@@ -12,11 +12,17 @@
 
 import express, { Request, Response, Router } from 'express';
 import sharp from 'sharp';
-import { supabaseAdmin } from '../config/supabase.js';
+import { supabaseAdmin } from '../config/supabase.js'; // 只剩 Storage(縮圖);資料庫走 db
+import { db, patchSet, rangeToLimit } from '../db/index.js';
 import { authenticateToken, requireAdmin } from '../middleware/auth.js';
 
 const router: Router = express.Router();
 const THUMBNAIL_BUCKET = 'thumbnails';
+
+/** PUT /:id 可更新的欄位(patchSet 白名單) */
+const VIDEO_PATCH_COLS = ['title', 'url', 'type', 'sort_order', 'is_visible', 'description', 'thumbnail_url'] as const;
+
+type VideoRow = Record<string, unknown> & { video_id: number; thumbnail_url: string | null };
 
 // ───────────────────────────────────────────────────────────────
 // Storage 輔助函式
@@ -86,22 +92,15 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
     );
 
     // Get total count
-    const { count, error: countError } = await supabaseAdmin
-      .from('videos')
-      .select('*', { count: 'exact', head: true })
-      .eq('is_visible', true);
+    const count = await db.count(`SELECT count(*) FROM videos WHERE is_visible = true`);
 
-    if (countError) throw countError;
+    // Get paginated data(count 是另一條查詢,offset 超過總數兩邊都是空清單)
+    const { limit: take, offset: skip } = rangeToLimit(offset, offset + limit - 1);
+    const data = await db.many(
+      `SELECT * FROM videos WHERE is_visible = true ORDER BY sort_order ASC LIMIT $1 OFFSET $2`,
+      [take, skip],
+    );
 
-    // Get paginated data
-    const { data, error } = await supabaseAdmin
-      .from('videos')
-      .select('*')
-      .eq('is_visible', true)
-      .order('sort_order', { ascending: true })
-      .range(offset, offset + limit - 1);
-
-    if (error) throw error;
     res.json({ data, total: count ?? 0 });
   } catch (err) {
     console.error('Get videos error:', err);
@@ -121,12 +120,7 @@ router.get(
   requireAdmin,
   async (req: Request, res: Response): Promise<void> => {
     try {
-      const { data, error } = await supabaseAdmin
-        .from('videos')
-        .select('*')
-        .order('sort_order', { ascending: true });
-
-      if (error) throw error;
+      const data = await db.many(`SELECT * FROM videos ORDER BY sort_order ASC`);
       res.json(data);
     } catch (err) {
       console.error('Get all videos error:', err);
@@ -165,12 +159,10 @@ router.post(
       }
 
       // 取得目前最小 sort_order，新影片放到最前面（越小越前）
-      const { data: minRow } = await supabaseAdmin
-        .from('videos')
-        .select('sort_order')
-        .order('sort_order', { ascending: true })
-        .limit(1)
-        .single();
+      // 舊程式不看 error(沒有影片 / 失敗 → 從 1 開始算)
+      const minRow = await db
+        .maybeOne<{ sort_order: number | null }>(`SELECT sort_order FROM videos ORDER BY sort_order ASC LIMIT 1`)
+        .catch(() => null);
 
       const baseOrder = (minRow?.sort_order ?? 1) as number;
 
@@ -187,12 +179,16 @@ router.post(
         ...(item.description ? { description: item.description } : {}),
       }));
 
-      const { data, error } = await supabaseAdmin
-        .from('videos')
-        .insert(rows)
-        .select();
+      // 陣列 insert:缺的鍵補 NULL(= postgrest-js defaultToNull);description 只有部分列有 → 其他列 NULL,
+      // 全部沒有 → 欄位預設值也是 NULL,所以欄位清單固定含 description 結果相同
+      const data = await db.many<VideoRow>(
+        `INSERT INTO videos (title, url, type, is_visible, sort_order, description)
+         SELECT title, url, type, is_visible, sort_order, description
+           FROM json_populate_recordset(null::videos, $1::json)
+         RETURNING *`,
+        [db.json(rows)],
+      );
 
-      if (error) throw error;
       if (!data) {
         res.json({ inserted: 0, data: [] });
         return;
@@ -207,20 +203,19 @@ router.post(
         const tempFilename = parseStorageFilename(tempUrl);
         if (!tempFilename) {
           // 外部 URL 或格式不符，直接存原值
-          const { error: upErr } = await supabaseAdmin
-            .from('videos')
-            .update({ thumbnail_url: tempUrl })
-            .eq('video_id', inserted.video_id);
-          if (!upErr) inserted.thumbnail_url = tempUrl;
+          const ok = await db
+            .query(`UPDATE videos SET thumbnail_url = $2 WHERE video_id = $1`, [inserted.video_id, tempUrl])
+            .then(() => true, () => false);
+          if (ok) inserted.thumbnail_url = tempUrl;
           continue;
         }
 
         try {
           const finalUrl = await finalizeThumbnail(tempFilename, inserted.video_id);
-          await supabaseAdmin
-            .from('videos')
-            .update({ thumbnail_url: finalUrl })
-            .eq('video_id', inserted.video_id);
+          // 舊程式不看這條 update 的 error
+          await db
+            .query(`UPDATE videos SET thumbnail_url = $2 WHERE video_id = $1`, [inserted.video_id, finalUrl])
+            .catch(() => undefined);
           inserted.thumbnail_url = finalUrl;
         } catch (err) {
           console.error(
@@ -253,20 +248,14 @@ router.post(
     try {
       const { title, url, type, sortOrder, description, thumbnail } = req.body;
 
-      const { data, error } = await supabaseAdmin
-        .from('videos')
-        .insert({
-          title,
-          url,
-          type: type || 'instagram',
-          sort_order: sortOrder || 0,
-          is_visible: true,
-          ...(description !== undefined && { description }),
-        })
-        .select()
-        .single();
+      // description 沒給 → 欄位預設值 NULL
+      const data = await db.one<VideoRow>(
+        `INSERT INTO videos (title, url, type, sort_order, is_visible, description)
+         VALUES ($1, $2, $3, $4, true, $5)
+         RETURNING *`,
+        [title ?? null, url ?? null, type || 'instagram', sortOrder || 0, description ?? null],
+      );
 
-      if (error) throw error;
       if (!data) {
         res.status(500).json({ error: '新增影片失敗' });
         return;
@@ -277,20 +266,20 @@ router.post(
         if (tempFilename) {
           try {
             const finalUrl = await finalizeThumbnail(tempFilename, data.video_id);
-            await supabaseAdmin
-              .from('videos')
-              .update({ thumbnail_url: finalUrl })
-              .eq('video_id', data.video_id);
+            // 舊程式不看這條 update 的 error
+            await db
+              .query(`UPDATE videos SET thumbnail_url = $2 WHERE video_id = $1`, [data.video_id, finalUrl])
+              .catch(() => undefined);
             data.thumbnail_url = finalUrl;
           } catch (err) {
             console.error('Finalize thumbnail failed:', err);
           }
         } else {
           // 外部 URL，直接存
-          await supabaseAdmin
-            .from('videos')
-            .update({ thumbnail_url: thumbnail })
-            .eq('video_id', data.video_id);
+          // 舊程式不看這條 update 的 error
+          await db
+            .query(`UPDATE videos SET thumbnail_url = $2 WHERE video_id = $1`, [data.video_id, thumbnail])
+            .catch(() => undefined);
           data.thumbnail_url = thumbnail;
         }
       }
@@ -366,10 +355,12 @@ router.put(
       const { orders } = req.body; // [{ id: 1, sortOrder: 0 }, ...]
 
       for (const item of orders) {
-        await supabaseAdmin
-          .from('videos')
-          .update({ sort_order: item.sortOrder })
-          .eq('video_id', item.id);
+        // 舊程式不看每一筆 update 的 error(id 格式錯 / 不存在 → 略過該筆);sortOrder 沒給 = 空 PATCH(不更新)
+        const set = patchSet({ sort_order: item.sortOrder }, ['sort_order'], 2);
+        if (!set) continue;
+        await db
+          .query(`UPDATE videos SET ${set.sql} WHERE video_id = $1`, [item.id ?? null, ...set.values])
+          .catch(() => undefined);
       }
 
       res.json({ success: true });
@@ -425,24 +416,22 @@ router.put(
         }
       }
 
-      const { data, error } = await supabaseAdmin
-        .from('videos')
-        .update({
-          ...(title !== undefined && { title }),
-          ...(url !== undefined && { url }),
-          ...(type !== undefined && { type }),
-          ...(sortOrder !== undefined && { sort_order: sortOrder }),
-          ...(isVisible !== undefined && { is_visible: isVisible }),
-          ...(description !== undefined && { description }),
-          ...(finalThumbnailUrl !== undefined && {
-            thumbnail_url: finalThumbnailUrl,
-          }),
-        })
-        .eq('video_id', id)
-        .select()
-        .single();
-
-      if (error) throw error;
+      // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;這裡同樣 throw → 500
+      const set = patchSet(
+        {
+          title,
+          url,
+          type,
+          sort_order: sortOrder,
+          is_visible: isVisible,
+          description,
+          thumbnail_url: finalThumbnailUrl,
+        },
+        VIDEO_PATCH_COLS,
+        2,
+      );
+      if (!set) throw new Error('更新影片:沒有任何欄位');
+      const data = await db.one(`UPDATE videos SET ${set.sql} WHERE video_id = $1 RETURNING *`, [id, ...set.values]);
       res.json(data);
     } catch (err) {
       console.error('Update video error:', err);
@@ -463,12 +452,7 @@ router.delete(
     try {
       const { id } = req.params;
 
-      const { error } = await supabaseAdmin
-        .from('videos')
-        .delete()
-        .eq('video_id', id);
-
-      if (error) throw error;
+      await db.query(`DELETE FROM videos WHERE video_id = $1`, [id]);
 
       // 清掉對應的縮圖檔（找不到也不報錯）
       await removeStorageFile(`${id}.webp`);

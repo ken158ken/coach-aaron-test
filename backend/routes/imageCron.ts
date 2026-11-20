@@ -19,7 +19,7 @@
  */
 
 import express, { Request, Response, Router } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db, patchSet, sqlIdent, sqlIdentList, rangeToLimit, isUndefinedTable, type DbError } from "../db/index.js";
 import { logger } from "../utils/logger.js";
 import {
   extractStoragePaths,
@@ -163,6 +163,56 @@ const SOFT_DELETE_TARGETS: ReadonlyArray<{
   },
 ];
 
+/** 動態識別字白名單(規範 §7.2:白名單 = 上面兩份設定常數本身) */
+const REF_TABLES = REFERENCE_SOURCES.map((s) => s.table);
+const REF_COLUMNS = [...new Set(REFERENCE_SOURCES.flatMap((s) => s.columns))];
+const SOFT_DELETE_TABLES = SOFT_DELETE_TARGETS.map((t) => t.table);
+const SOFT_DELETE_ID_COLUMNS = SOFT_DELETE_TARGETS.map((t) => t.idColumn);
+
+/**
+ * 步驟 2 的候選列查詢(原 `.select(id, 圖片欄, 內文欄).lt("deleted_at", cutoff).or(圖片欄.not.is.null, 內文欄.ilike.*…*).limit(n)`)。
+ * OR 條件的欄位數依表而異,動態組 WHERE 只能拼字串 → 改成每張表一條字面 SQL(欄位必須與 SOFT_DELETE_TARGETS 一致)。
+ * PostgREST ilike 樣式的 `*` = `%`;樣式是程式常數(沒有使用者輸入)。
+ */
+async function selectSoftDeleteCandidates(
+  table: string,
+  cutoff: string,
+  limit: number,
+): Promise<Record<string, unknown>[]> {
+  switch (table) {
+    case "courses":
+      return db.many(
+        `SELECT course_id, course_thumbnail_url, course_banner_url, course_content, course_content_en
+           FROM courses
+          WHERE deleted_at < $1
+            AND (course_thumbnail_url IS NOT NULL OR course_banner_url IS NOT NULL
+                 OR course_content ILIKE '%/storage/v1/object/public/%' OR course_content_en ILIKE '%/storage/v1/object/public/%')
+          LIMIT $2`,
+        [cutoff, limit],
+      );
+    case "lesson_videos":
+      return db.many(
+        `SELECT id, thumbnail_url
+           FROM lesson_videos
+          WHERE deleted_at < $1 AND (thumbnail_url IS NOT NULL)
+          LIMIT $2`,
+        [cutoff, limit],
+      );
+    case "articles":
+      return db.many(
+        `SELECT article_id, article_thumbnail_url, article_banner_url, article_content, article_content_en
+           FROM articles
+          WHERE deleted_at < $1
+            AND (article_thumbnail_url IS NOT NULL OR article_banner_url IS NOT NULL
+                 OR article_content ILIKE '%/storage/v1/object/public/%' OR article_content_en ILIKE '%/storage/v1/object/public/%')
+          LIMIT $2`,
+        [cutoff, limit],
+      );
+    default:
+      throw new Error(`軟刪除清理:未定義 ${table} 的候選查詢`);
+  }
+}
+
 // ───────────────────────────────────────────────────────────────
 // 統計型別
 // ───────────────────────────────────────────────────────────────
@@ -256,28 +306,10 @@ async function cleanupSoftDeleted(
       // 只挑「還留著圖片欄位或內文含 storage URL」的 row，
       // 處理完會被清成 NULL，不會每天重複掃到同一批。
       const htmlColumns = target.htmlColumns ?? [];
-      const orFilter = [
-        ...target.imageColumns.map((c) => `${c}.not.is.null`),
-        ...htmlColumns.map(
-          (c) => `${c}.ilike.*/storage/v1/object/public/*`,
-        ),
-      ].join(",");
 
-      const selectCols = [
-        target.idColumn,
-        ...target.imageColumns,
-        ...htmlColumns,
-      ].join(", ");
+      const data = await selectSoftDeleteCandidates(target.table, cutoff, MAX_SOFT_DELETE_ROWS - rows);
 
-      const { data, error } = await supabaseAdmin
-        .from(target.table)
-        .select(selectCols)
-        .lt("deleted_at", cutoff)
-        .or(orFilter)
-        .limit(MAX_SOFT_DELETE_ROWS - rows);
-
-      if (error) throw error;
-      if (!data || data.length === 0) continue;
+      if (data.length === 0) continue;
 
       for (const raw of data) {
         if (isExpired()) break;
@@ -302,11 +334,15 @@ async function cleanupSoftDeleted(
           }
         }
 
-        const { error: updErr } = await supabaseAdmin
-          .from(target.table)
-          .update(patch)
-          .eq(target.idColumn, id);
-        if (updErr) throw updErr;
+        // patch 一定含 imageColumns(設 NULL)→ set 不會是 null
+        const set = patchSet(patch, [...target.imageColumns, ...htmlColumns], 2);
+        if (set) {
+          await db.query(
+            `UPDATE ${sqlIdent(target.table, SOFT_DELETE_TABLES)} SET ${set.sql}
+              WHERE ${sqlIdent(target.idColumn, SOFT_DELETE_ID_COLUMNS)} = $1`,
+            [id ?? null, ...set.values],
+          );
+        }
 
         rows += 1;
         if (rows >= MAX_SOFT_DELETE_ROWS) break;
@@ -333,15 +369,23 @@ async function collectSourceRefs(
   refs: Set<string>,
 ): Promise<"ok" | "skip" | "abort"> {
   for (let page = 0; page < REF_MAX_PAGES; page++) {
-    const { data, error } = await supabaseAdmin
-      .from(source.table)
-      .select(source.columns.join(", "))
-      .range(page * REF_PAGE_SIZE, (page + 1) * REF_PAGE_SIZE - 1);
+    let data: Record<string, unknown>[] | null = null;
+    let error: DbError | null = null;
+    try {
+      // 原本沒有 order(PostgREST 也是不排序分頁)→ 照抄
+      const { limit: take, offset: skip } = rangeToLimit(page * REF_PAGE_SIZE, (page + 1) * REF_PAGE_SIZE - 1);
+      data = await db.many(
+        `SELECT ${sqlIdentList(source.columns, REF_COLUMNS)} FROM ${sqlIdent(source.table, REF_TABLES)} LIMIT $1 OFFSET $2`,
+        [take, skip],
+      );
+    } catch (e) {
+      error = e as DbError;
+    }
 
     if (error) {
       // optional 來源：表不存在（migration 未跑）視為可略過
       const missingTable =
-        error.code === "42P01" ||
+        isUndefinedTable(error) ||
         error.code === "PGRST205" ||
         /does not exist|find the table/i.test(error.message ?? "");
       if (source.optional && missingTable) {
@@ -581,26 +625,29 @@ router.get("/smoke", async (req: Request, res: Response): Promise<void> => {
   // 1+2+3. 註冊關鍵路徑：INSERT 欄位組必須與 routes/auth.ts 的註冊完全一致
   const tag = `ci_smoke_${Date.now()}`;
   try {
-    const { data: created, error: insErr } = await supabaseAdmin
-      .from("users")
-      .insert({
-        username: tag,
-        email: `${tag}@smoke.local`,
-        password_hash: "!ci-smoke-not-a-login",
-        display_name: "CI Smoke（自動清除）",
-        phone_number: null,
-      })
-      .select("user_id, email")
-      .single();
+    let created: { user_id: number; email: string } | null = null;
+    let insErr: Error | null = null;
+    try {
+      created = await db.one<{ user_id: number; email: string }>(
+        `INSERT INTO users (username, email, password_hash, display_name, phone_number)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING user_id, email`,
+        [tag, `${tag}@smoke.local`, "!ci-smoke-not-a-login", "CI Smoke（自動清除）", null],
+      );
+    } catch (e) {
+      insErr = e as Error;
+    }
 
     if (insErr || !created) {
       fail("register_insert", insErr?.message ?? "no row returned");
     } else {
       checks.register_insert = "ok";
-      const { error: delErr } = await supabaseAdmin
-        .from("users")
-        .delete()
-        .eq("user_id", created.user_id);
+      let delErr: Error | null = null;
+      try {
+        await db.query(`DELETE FROM users WHERE user_id = $1`, [created.user_id]);
+      } catch (e) {
+        delErr = e as Error;
+      }
       if (delErr) fail("register_cleanup", delErr.message);
       else checks.register_cleanup = "ok";
     }
@@ -609,11 +656,15 @@ router.get("/smoke", async (req: Request, res: Response): Promise<void> => {
   }
 
   // 4. 核心表可讀
-  for (const table of ["courses", "articles", "site_content"] as const) {
-    const { error } = await supabaseAdmin
-      .from(table)
-      .select("*", { count: "exact", head: true })
-      .limit(1);
+  const SMOKE_TABLES = ["courses", "articles", "site_content"] as const;
+  for (const table of SMOKE_TABLES) {
+    // 原本是 count=exact + head(只看會不會出錯)
+    let error: Error | null = null;
+    try {
+      await db.count(`SELECT count(*) FROM ${sqlIdent(table, SMOKE_TABLES)}`);
+    } catch (e) {
+      error = e as Error;
+    }
     if (error) fail(`read_${table}`, error.message);
     else checks[`read_${table}`] = "ok";
   }
@@ -628,15 +679,19 @@ router.get("/smoke", async (req: Request, res: Response): Promise<void> => {
       fullColumns: ARTICLE_LIST_COLUMNS,
       legacyColumns: ARTICLE_LIST_LEGACY_COLUMNS,
       nullFields: ARTICLE_AEO_FIELDS,
-      run: (columns) =>
-        supabaseAdmin
-          .from("articles")
-          .select(columns)
-          .is("deleted_at", null)
-          .limit(1) as unknown as PromiseLike<{
-          data: Record<string, unknown>[] | null;
-          error: { code?: string; message?: string } | null;
-        }>,
+      // columns 只會是上面兩個常數之一(selectWithFallback 先 full、42703 再 legacy)→ 各寫一條字面 SQL
+      run: async (columns) => {
+        try {
+          const data = await db.many(
+            columns === ARTICLE_LIST_COLUMNS
+              ? `SELECT ${ARTICLE_LIST_COLUMNS} FROM articles WHERE deleted_at IS NULL LIMIT 1`
+              : `SELECT ${ARTICLE_LIST_LEGACY_COLUMNS} FROM articles WHERE deleted_at IS NULL LIMIT 1`,
+          );
+          return { data, error: null };
+        } catch (e) {
+          return { data: null, error: e as DbError };
+        }
+      },
     });
 
     if (error) {

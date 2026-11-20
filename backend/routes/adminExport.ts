@@ -9,7 +9,7 @@
  */
 
 import express, { Request, Response, Router } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db } from "../db/index.js";
 import { authenticateToken, requireAdmin } from "../middleware/auth.js";
 import { logger } from "../utils/logger.js";
 import {
@@ -34,6 +34,9 @@ const router: Router = express.Router();
 const TZ = "Asia/Taipei";
 
 const guard = [authenticateToken, requireAdmin];
+
+/** 匯出列(欄位依各模組 SELECT) */
+type R = Record<string, any>;
 
 function fmtTime(iso: string | null | undefined): string {
   if (!iso) return "";
@@ -66,16 +69,18 @@ const MODULE_LIST = Object.entries(MODULE_NAMES).map(([key, name]) => ({ key, na
 
 // ===== 各模組資料抓取函式 =====
 
+// KD-06:舊程式每個模組都被 PostgREST max-rows 截在 1000 列(含寫了 .limit(5000) / .limit(3000) 的兩個);
+// 新程式照程式本意:全表匯出不截,有寫 limit 的照寫的數字。
 async function fetchModule(key: string): Promise<ExportRow[]> {
   switch (key) {
     // ---------- 使用者（排除密碼）----------
     case "users": {
-      const { data, error } = await supabaseAdmin
-        .from("users")
-        .select("user_id, username, display_name, email, phone_number, is_active, email_verified, created_at")
-        .order("created_at", { ascending: false });
-      if (error) throw error;
-      return (data || []).map((r) => ({
+      const data = await db.many<R>(
+        `SELECT user_id, username, display_name, email, phone_number, is_active, email_verified, created_at
+           FROM users
+          ORDER BY created_at DESC`,
+      );
+      return data.map((r) => ({
         用戶ID: r.user_id,
         帳號: r.username || "",
         顯示名稱: r.display_name || "",
@@ -89,12 +94,12 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
 
     // ---------- 課程 ----------
     case "courses": {
-      const { data, error } = await supabaseAdmin
-        .from("courses")
-        .select("course_id, course_title, course_category, course_level, price, status, created_at")
-        .order("created_at", { ascending: false });
-      if (error) throw error;
-      return (data || []).map((r) => ({
+      const data = await db.many<R>(
+        `SELECT course_id, course_title, course_category, course_level, price, status, created_at
+           FROM courses
+          ORDER BY created_at DESC`,
+      );
+      return data.map((r) => ({
         課程ID: r.course_id,
         課程名稱: r.course_title,
         分類: r.course_category || "",
@@ -107,12 +112,12 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
 
     // ---------- 文章 ----------
     case "articles": {
-      const { data, error } = await supabaseAdmin
-        .from("articles")
-        .select("article_id, article_title, article_slug, article_category, status, view_count, created_at")
-        .order("created_at", { ascending: false });
-      if (error) throw error;
-      return (data || []).map((r) => ({
+      const data = await db.many<R>(
+        `SELECT article_id, article_title, article_slug, article_category, status, view_count, created_at
+           FROM articles
+          ORDER BY created_at DESC`,
+      );
+      return data.map((r) => ({
         文章ID: r.article_id,
         標題: r.article_title,
         Slug: r.article_slug || "",
@@ -125,12 +130,12 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
 
     // ---------- Reels 影片 ----------
     case "videos": {
-      const { data, error } = await supabaseAdmin
-        .from("videos")
-        .select("video_id, title, url, type, description, is_visible, sort_order, thumbnail_url")
-        .order("sort_order", { ascending: true });
-      if (error) throw error;
-      return (data || []).map((r) => ({
+      const data = await db.many<R>(
+        `SELECT video_id, title, url, type, description, is_visible, sort_order, thumbnail_url
+           FROM videos
+          ORDER BY sort_order ASC`,
+      );
+      return data.map((r) => ({
         影片ID: r.video_id,
         標題: r.title || "",
         類型: r.type || "",
@@ -144,12 +149,12 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
 
     // ---------- 教學影片 ----------
     case "lessons": {
-      const { data, error } = await supabaseAdmin
-        .from("lesson_videos")
-        .select("id, title, loom_id, duration_seconds, keywords, is_published, created_at")
-        .order("created_at", { ascending: false });
-      if (error) throw error;
-      return (data || []).map((r) => ({
+      const data = await db.many<R>(
+        `SELECT id, title, loom_id, duration_seconds, keywords, is_published, created_at
+           FROM lesson_videos
+          ORDER BY created_at DESC`,
+      );
+      return data.map((r) => ({
         ID: r.id,
         標題: r.title,
         LoomID: r.loom_id || "",
@@ -162,15 +167,15 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
 
     // ---------- 預約記錄 ----------
     case "bookings": {
-      const { data, error } = await supabaseAdmin
-        .from("bookings")
-        .select(
-          `id, status, start_at, end_at, user_note, contact_email, created_at,
-           user:users(display_name, email)`,
-        )
-        .order("start_at", { ascending: false });
-      if (error) throw error;
-      return (data || []).map((r) => {
+      const data = await db.many<R>(
+        `SELECT b.id, b.status, b.start_at, b.end_at, b.user_note, b.contact_email, b.created_at,
+                (SELECT to_jsonb(u) FROM (
+                   SELECT users.display_name, users.email FROM users WHERE users.user_id = b.user_id
+                 ) u) AS "user"
+           FROM bookings b
+          ORDER BY b.start_at DESC`,
+      );
+      return data.map((r) => {
         const u = r.user as { display_name?: string; email?: string } | null;
         return {
           預約ID: r.id,
@@ -187,13 +192,14 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
 
     // ---------- 所有聊天記錄 ----------
     case "chat_all": {
-      const { data, error } = await supabaseAdmin
-        .from("chat_messages")
-        .select("id, conversation_id, sender_id, content, message_type, created_at")
-        .order("created_at", { ascending: false })
-        .limit(5000);
-      if (error) throw error;
-      return (data || []).map((r) => ({
+      // KD-06:舊程式 .limit(5000) 實際被 PostgREST max-rows 截在 1000 列;這裡照程式本意取 5000 列
+      const data = await db.many<R>(
+        `SELECT id, conversation_id, sender_id, content, message_type, created_at
+           FROM chat_messages
+          ORDER BY created_at DESC
+          LIMIT 5000`,
+      );
+      return data.map((r) => ({
         訊息ID: r.id,
         對話ID: r.conversation_id,
         發送者ID: r.sender_id,
@@ -205,12 +211,12 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
 
     // ---------- 跑馬燈 ----------
     case "marquee": {
-      const { data, error } = await supabaseAdmin
-        .from("marquee_items")
-        .select("id, type, icon, label, sub, sort_order, is_active")
-        .order("sort_order", { ascending: true });
-      if (error) throw error;
-      return (data || []).map((r) => ({
+      const data = await db.many<R>(
+        `SELECT id, type, icon, label, sub, sort_order, is_active
+           FROM marquee_items
+          ORDER BY sort_order ASC`,
+      );
+      return data.map((r) => ({
         ID: r.id,
         類型: r.type || "",
         圖示: r.icon || "",
@@ -223,12 +229,12 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
 
     // ---------- Podcast ----------
     case "podcast": {
-      const { data, error } = await supabaseAdmin
-        .from("podcast_episodes")
-        .select("id, title, description, duration, episode_date, category, sort_order, is_active")
-        .order("sort_order", { ascending: true });
-      if (error) throw error;
-      return (data || []).map((r) => ({
+      const data = await db.many<R>(
+        `SELECT id, title, description, duration, episode_date, category, sort_order, is_active
+           FROM podcast_episodes
+          ORDER BY sort_order ASC`,
+      );
+      return data.map((r) => ({
         ID: r.id,
         標題: r.title,
         描述: r.description || "",
@@ -242,13 +248,14 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
 
     // ---------- 通知記錄 ----------
     case "notifications": {
-      const { data, error } = await supabaseAdmin
-        .from("notifications")
-        .select("id, user_id, type, title, body, is_read, created_at")
-        .order("created_at", { ascending: false })
-        .limit(3000);
-      if (error) throw error;
-      return (data || []).map((r) => ({
+      // KD-06:舊程式 .limit(3000) 實際被 PostgREST max-rows 截在 1000 列;這裡照程式本意取 3000 列
+      const data = await db.many<R>(
+        `SELECT id, user_id, type, title, body, is_read, created_at
+           FROM notifications
+          ORDER BY created_at DESC
+          LIMIT 3000`,
+      );
+      return data.map((r) => ({
         通知ID: r.id,
         接收者ID: r.user_id,
         類型: r.type || "",
@@ -261,12 +268,12 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
 
     // ---------- 站內文案 ----------
     case "site_content": {
-      const { data, error } = await supabaseAdmin
-        .from("site_content")
-        .select("content_id, content_key, content_value, content_type, updated_at")
-        .order("content_key", { ascending: true });
-      if (error) throw error;
-      return (data || []).map((r) => ({
+      const data = await db.many<R>(
+        `SELECT content_id, content_key, content_value, content_type, updated_at
+           FROM site_content
+          ORDER BY content_key ASC`,
+      );
+      return data.map((r) => ({
         ID: r.content_id,
         鍵名: r.content_key,
         內容值: typeof r.content_value === "object" ? JSON.stringify(r.content_value) : String(r.content_value ?? ""),
@@ -277,12 +284,12 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
 
     // ---------- 管理員白名單 ----------
     case "whitelist": {
-      const { data, error } = await supabaseAdmin
-        .from("admin_whitelist")
-        .select("whitelist_id, email, display_name, is_active, created_at")
-        .order("created_at", { ascending: true });
-      if (error) throw error;
-      return (data || []).map((r) => ({
+      const data = await db.many<R>(
+        `SELECT whitelist_id, email, display_name, is_active, created_at
+           FROM admin_whitelist
+          ORDER BY created_at ASC`,
+      );
+      return data.map((r) => ({
         ID: r.whitelist_id,
         Email: r.email,
         顯示名稱: r.display_name || "",
@@ -293,12 +300,12 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
 
     // ---------- Landing Pages ----------
     case "landing_pages": {
-      const { data, error } = await supabaseAdmin
-        .from("lp_projects")
-        .select("id, project_code, project_name, customer_name, status, custom_slug, created_at")
-        .order("created_at", { ascending: false });
-      if (error) throw error;
-      return (data || []).map((r) => ({
+      const data = await db.many<R>(
+        `SELECT id, project_code, project_name, customer_name, status, custom_slug, created_at
+           FROM lp_projects
+          ORDER BY created_at DESC`,
+      );
+      return data.map((r) => ({
         專案ID: r.id,
         專案代碼: r.project_code || "",
         專案名稱: r.project_name || "",
