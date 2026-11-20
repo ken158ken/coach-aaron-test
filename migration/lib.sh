@@ -111,3 +111,46 @@ latest_dump() { ls -1d "$MIG_HOME"/dumps/2* 2>/dev/null | LC_ALL=C sort | tail -
 
 # 檔案權限收斂(真實資料:目錄 700、檔案 600)
 lock_down() { local d="$1"; find "$d" -type d -exec chmod 700 {} + ; find "$d" -type f -exec chmod 600 {} + ; }
+
+# ---------------------------------------------------------------- 在目標網路上跑 backend 的 node 工具(切換日 / 演練)
+# 目標庫只在 docker internal 網路上(沒有主機埠)→ 用拋棄式 node 容器接上 TGT_NET 執行 backend/scripts/*.ts、backend/db/migrate.ts。
+#   tgt_node <sh 腳本字串> [docker run 額外參數…]
+#   - repo 唯讀掛在 /repo(工作目錄 /repo/backend;用 repo 的 node_modules,tsx 直接跑 .ts)
+#   - DATABASE_URL 在容器內由密碼檔組出(postgres://$TGT_USER:<pw>@$TGT_HOST:5432/$TGT_DB),不經指令列;輸出經 mask
+#   - 需要專案代號的工具:REF_FILE=<主機檔>(唯讀掛 /run/tgt/ref,腳本裡 "$(cat /run/tgt/ref)")
+NODE_IMAGE="${AARON_NODE_IMAGE:-node:22-alpine}"
+tgt_node() {
+  local script="$1"; shift
+  : "${TGT_NET:?}" "${TGT_HOST:?}" "${TGT_DB:?}" "${TGT_USER:?}" "${TGT_PWFILE:?}"
+  [[ -r "$TGT_PWFILE" ]] || die "目標密碼檔讀不到:$TGT_PWFILE"
+  local extra=()
+  [[ -n "${REF_FILE:-}" ]] && extra+=(-v "$REF_FILE:/run/tgt/ref:ro")
+  docker run --rm -i --network "$TGT_NET" --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "$REPO_DIR:/repo:ro" -v "$TGT_PWFILE:/run/tgt/pw:ro" "${extra[@]}" \
+    -e TGT_USER="$TGT_USER" -e TGT_HOST="$TGT_HOST" -e TGT_DB="$TGT_DB" -e TZ=UTC \
+    -w /repo/backend "$@" --entrypoint sh "$NODE_IMAGE" -c '
+set -eu
+umask 077
+export DATABASE_URL="postgres://${TGT_USER}:$(head -n1 /run/tgt/pw | tr -d "\r\n")@${TGT_HOST}:5432/${TGT_DB}"
+'"$script" 2>&1 | mask
+  return "${PIPESTATUS[0]}"
+}
+
+# 專案代號(ref)→ 0600 暫存檔(不印出);用完由呼叫端刪
+ref_to_file() { # <輸出檔>
+  [[ -r "$SRC_URL_FILE" ]] || die "找不到來源連線字串檔"
+  (umask 077; grep -oE '(postgres\.|db\.)[a-z0-9]{20}' "$SRC_URL_FILE" | head -1 | sed -E 's/^(postgres|db)\.//' >"$1")
+  [[ $(tr -d '\n' <"$1" | wc -c) == 20 ]] || die "無法從連線字串推得專案代號(不印出)"
+}
+
+# 目標設定:set_target drill|prod <角色>  → TGT_* 變數(drill = drill.sh 的拋棄式庫;prod = 正式 aaron-db)
+set_target() {
+  local t="$1" role="$2"
+  case "$t" in
+    drill) TGT_NET=aaron-mig-net TGT_HOST=aaron-mig-target TGT_PWFILE="$MIG_HOME/drill/secrets/$role.pw" ;;
+    prod)  TGT_NET=aaron-db-net  TGT_HOST=aaron-db         TGT_PWFILE="$HOME/.config/aaron-coach/pg/$role.pw" ;;
+    *) die "目標要 drill 或 prod(得到「$t」)" ;;
+  esac
+  TGT_DB=aaron TGT_USER="$role" TGT_PORT=5432
+  export TGT_NET TGT_HOST TGT_DB TGT_USER TGT_PWFILE TGT_PORT
+}
