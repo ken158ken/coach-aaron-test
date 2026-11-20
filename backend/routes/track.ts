@@ -21,7 +21,7 @@ import express, { Request, Response, Router } from "express";
 import rateLimit from "express-rate-limit";
 import { toZonedTime } from "date-fns-tz/toZonedTime";
 import { format } from "date-fns/format";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db, rangeToLimit } from "../db/index.js";
 import { authenticateToken, requireAdmin } from "../middleware/auth.js";
 import { logger } from "../utils/logger.js";
 import { classifyReferrer, type SourceClass } from "../utils/trafficSource.js";
@@ -86,20 +86,20 @@ router.post(
       // referrer 只取 host（丟掉路徑/查詢），分類交給純函式
       const { host, sourceClass } = classifyReferrer(referrerRaw);
 
-      const { error } = await supabaseAdmin.from("traffic_events").insert({
-        day: format(toZonedTime(new Date(), TAIPEI), "yyyy-MM-dd"),
-        path,
-        referrer_host: host,
-        source_class: sourceClass,
-        lang,
-      });
-
-      // 表還沒建（041 未貼）→ 當作沒這回事，不噴錯、不留 error log 洗 quota
-      if (error && !isUndefinedTable(error)) {
-        logger.warn("traffic_events 寫入失敗", {
-          code: error.code,
-          message: error.message,
-        });
+      try {
+        await db.query(
+          `INSERT INTO traffic_events (day, path, referrer_host, source_class, lang)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [format(toZonedTime(new Date(), TAIPEI), "yyyy-MM-dd"), path, host ?? null, sourceClass, lang],
+        );
+      } catch (error) {
+        // 表還沒建（041 未貼）→ 當作沒這回事，不噴錯、不留 error log 洗 quota
+        if (!isUndefinedTable(error)) {
+          logger.warn("traffic_events 寫入失敗", {
+            code: (error as { code?: string })?.code,
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
 
       res.status(204).end();
@@ -163,14 +163,18 @@ trafficAdminRouter.get(
       let truncated = false;
 
       for (let offset = 0; offset < MAX_ROWS; offset += PAGE_SIZE) {
-        const { data, error } = await supabaseAdmin
-          .from("traffic_events")
-          .select("day, path, referrer_host, source_class")
-          .gte("day", startDay)
-          .order("id", { ascending: false })
-          .range(offset, offset + PAGE_SIZE - 1);
-
-        if (error) {
+        const { limit: take, offset: skip } = rangeToLimit(offset, offset + PAGE_SIZE - 1);
+        let batch: TrafficRow[];
+        try {
+          batch = await db.many<TrafficRow>(
+            `SELECT day, path, referrer_host, source_class
+               FROM traffic_events
+              WHERE day >= $1
+              ORDER BY id DESC
+              LIMIT $2 OFFSET $3`,
+            [startDay, take, skip],
+          );
+        } catch (error) {
           // 041 未貼 → 回空彙總而不是 500，後台頁面照常顯示
           if (isUndefinedTable(error)) {
             res.json({
@@ -187,7 +191,6 @@ trafficAdminRouter.get(
           throw error;
         }
 
-        const batch = (data || []) as unknown as TrafficRow[];
         rows.push(...batch);
         if (batch.length < PAGE_SIZE) break;
         if (rows.length >= MAX_ROWS) {
