@@ -16,7 +16,8 @@
 
 import admin from "firebase-admin";
 import webpush from "web-push";
-import { supabaseAdmin } from "../config/supabase.js";
+import { supabaseAdmin } from "../config/supabase.js"; // 只用 Realtime(channel().send),W6 另行處理
+import { db } from "../db/index.js";
 import { logger } from "./logger.js";
 
 export type NotificationType =
@@ -118,20 +119,12 @@ export async function createNotification(
   // 1. 寫 DB
   let notifRow: { id: number } | null = null;
   try {
-    const { data, error } = await supabaseAdmin
-      .from("notifications")
-      .insert({
-        user_id: userId,
-        type,
-        title,
-        body,
-        link: link || null,
-        icon_url: iconUrl || null,
-        metadata: metadata || null,
-      })
-      .select("id, user_id, type, title, body, link, icon_url, metadata, is_read, created_at")
-      .single();
-    if (error) throw error;
+    const data = await db.one<{ id: number }>(
+      `INSERT INTO notifications (user_id, type, title, body, link, icon_url, metadata)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+       RETURNING id, user_id, type, title, body, link, icon_url, metadata, is_read, created_at`,
+      [userId, type, title, body, link || null, iconUrl || null, metadata ? db.json(metadata) : null],
+    );
     notifRow = data;
 
     // 2. Realtime broadcast 給該用戶
@@ -193,12 +186,18 @@ async function dispatchPush(
   userId: number,
   payload: PushPayload,
 ): Promise<void> {
-  const { data: subs } = await supabaseAdmin
-    .from("push_subscriptions")
-    .select("id, endpoint, p256dh, auth, provider")
-    .eq("user_id", userId);
+  // 原程式不看 error:查詢失敗 = 沒有訂閱(不推播);保留同樣的降級(規範 §4.2 ①)
+  let subs: PushSubRow[] = [];
+  try {
+    subs = await db.many<PushSubRow>(
+      `SELECT id, endpoint, p256dh, auth, provider FROM push_subscriptions WHERE user_id = $1`,
+      [userId],
+    );
+  } catch (err) {
+    logger.warn("讀取 push 訂閱失敗(不推播)", { error: (err as Error)?.message, userId });
+  }
 
-  if (!subs || subs.length === 0) return;
+  if (subs.length === 0) return;
 
   await Promise.all(
     (subs as PushSubRow[]).map((s) => sendOne(s, payload)),
@@ -293,10 +292,10 @@ async function sendFcm(
 
 async function touchLastUsed(id: number): Promise<void> {
   try {
-    await supabaseAdmin
-      .from("push_subscriptions")
-      .update({ last_used_at: new Date().toISOString() })
-      .eq("id", id);
+    await db.query(`UPDATE push_subscriptions SET last_used_at = $2 WHERE id = $1`, [
+      id,
+      new Date().toISOString(),
+    ]);
   } catch {
     // 失敗無關緊要
   }
@@ -304,7 +303,7 @@ async function touchLastUsed(id: number): Promise<void> {
 
 async function deleteSubscription(id: number, reason: string): Promise<void> {
   try {
-    await supabaseAdmin.from("push_subscriptions").delete().eq("id", id);
+    await db.query(`DELETE FROM push_subscriptions WHERE id = $1`, [id]);
     logger.info("Push 訂閱失效已清理", { subId: id, reason });
   } catch (err) {
     logger.warn("清理失效訂閱失敗", {
