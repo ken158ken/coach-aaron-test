@@ -9,7 +9,7 @@
  */
 
 import express, { Request, Response, Router } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db, patchSet } from "../db/index.js";
 import { authenticateToken, requireAdmin } from "../middleware/auth.js";
 
 const router: Router = express.Router();
@@ -17,6 +17,9 @@ const router: Router = express.Router();
 type MarqueeType = "cert" | "stat";
 const isValidType = (t: unknown): t is MarqueeType =>
   t === "cert" || t === "stat";
+
+/** PUT 可更新的欄位(patchSet 白名單) */
+const MARQUEE_PATCH_COLS = ["type", "icon", "label", "sub", "sort_order", "is_active"] as const;
 
 // =======================================================
 // 公開 API — 給首頁讀取
@@ -28,15 +31,13 @@ const isValidType = (t: unknown): t is MarqueeType =>
  */
 router.get("/", async (_req: Request, res: Response): Promise<void> => {
   try {
-    const { data, error } = await supabaseAdmin
-      .from("marquee_items")
-      .select("id, type, icon, label, sub, sort_order")
-      .eq("is_active", true)
-      .order("type", { ascending: true })
-      .order("sort_order", { ascending: true });
-
-    if (error) throw error;
-    res.json(data || []);
+    const rows = await db.many(
+      `SELECT id, type, icon, label, sub, sort_order
+         FROM marquee_items
+        WHERE is_active = true
+        ORDER BY type ASC, sort_order ASC`,
+    );
+    res.json(rows);
   } catch (err) {
     console.error("Get marquee items error:", err);
     res.status(500).json({ error: "取得 Marquee 項目失敗" });
@@ -57,14 +58,10 @@ router.get(
   requireAdmin,
   async (_req: Request, res: Response): Promise<void> => {
     try {
-      const { data, error } = await supabaseAdmin
-        .from("marquee_items")
-        .select("*")
-        .order("type", { ascending: true })
-        .order("sort_order", { ascending: true });
-
-      if (error) throw error;
-      res.json(data || []);
+      const rows = await db.many(
+        `SELECT * FROM marquee_items ORDER BY type ASC, sort_order ASC`,
+      );
+      res.json(rows);
     } catch (err) {
       console.error("Get all marquee items error:", err);
       res.status(500).json({ error: "取得 Marquee 項目失敗" });
@@ -93,21 +90,13 @@ router.post(
         return;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("marquee_items")
-        .insert({
-          type,
-          icon: icon || "",
-          label: label.trim(),
-          sub: sub || "",
-          sort_order: sortOrder ?? 0,
-          is_active: true,
-        })
-        .select()
-        .single();
-
-      if (error) throw error;
-      res.json(data);
+      const row = await db.one(
+        `INSERT INTO marquee_items (type, icon, label, sub, sort_order, is_active)
+         VALUES ($1, $2, $3, $4, $5, true)
+         RETURNING *`,
+        [type, icon || "", label.trim(), sub || "", sortOrder ?? 0],
+      );
+      res.json(row);
     } catch (err) {
       console.error("Create marquee item error:", err);
       res.status(500).json({ error: "新增 Marquee 項目失敗" });
@@ -141,15 +130,14 @@ router.put(
       if (sortOrder !== undefined) updateData.sort_order = sortOrder;
       if (isActive !== undefined) updateData.is_active = isActive;
 
-      const { data, error } = await supabaseAdmin
-        .from("marquee_items")
-        .update(updateData)
-        .eq("id", id)
-        .select()
-        .single();
-
-      if (error) throw error;
-      res.json(data);
+      // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;db.one 0 列同樣 throw → 500
+      const set = patchSet(updateData, MARQUEE_PATCH_COLS, 2);
+      if (!set) throw new Error("marquee 更新:沒有任何欄位");
+      const row = await db.one(
+        `UPDATE marquee_items SET ${set.sql} WHERE id = $1 RETURNING *`,
+        [id, ...set.values],
+      );
+      res.json(row);
     } catch (err) {
       console.error("Update marquee item error:", err);
       res.status(500).json({ error: "更新 Marquee 項目失敗" });
@@ -168,12 +156,7 @@ router.delete(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const { id } = req.params;
-      const { error } = await supabaseAdmin
-        .from("marquee_items")
-        .delete()
-        .eq("id", id);
-
-      if (error) throw error;
+      await db.query(`DELETE FROM marquee_items WHERE id = $1`, [id]);
       res.json({ success: true });
     } catch (err) {
       console.error("Delete marquee item error:", err);

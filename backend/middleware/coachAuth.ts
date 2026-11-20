@@ -11,7 +11,7 @@
  */
 
 import { Request, Response, NextFunction } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db } from "../db/index.js";
 
 declare global {
   namespace Express {
@@ -26,16 +26,16 @@ export async function getActiveCoach(): Promise<{
   id: number;
   userId: number;
 } | null> {
-  const { data, error } = await supabaseAdmin
-    .from("coach_profile")
-    .select("id, user_id")
-    .eq("is_active", true)
-    .order("id", { ascending: true })
-    .limit(1)
-    .maybeSingle();
-
-  if (error || !data) return null;
-  return { id: data.id, userId: data.user_id };
+  // 舊程式 `if (error || !data) return null`:查詢失敗也回 null
+  try {
+    const data = await db.maybeOne<{ id: number; user_id: number }>(
+      `SELECT id, user_id FROM coach_profile WHERE is_active = true ORDER BY id ASC LIMIT 1`,
+    );
+    if (!data) return null;
+    return { id: data.id, userId: data.user_id };
+  } catch {
+    return null;
+  }
 }
 
 /** 取呼叫者的 email（從 JWT），失敗回 null */
@@ -45,14 +45,16 @@ function getRequesterEmail(req: Request): string | null {
 
 /** 檢查該 email 是否為 admin（notes 等模組的混合權限判斷也重用） */
 export async function isAdminEmail(email: string): Promise<boolean> {
-  const { data, error } = await supabaseAdmin
-    .from("admin_whitelist")
-    .select("email")
-    .eq("email", email)
-    .eq("is_active", true)
-    .maybeSingle();
-  if (error || !data) return false;
-  return true;
+  // 舊程式 `if (error || !data) return false`(含 maybeSingle 多列的 PGRST116)→ 任何錯誤都回 false
+  try {
+    const data = await db.maybeOne(
+      `SELECT email FROM admin_whitelist WHERE email = $1 AND is_active = true`,
+      [email],
+    );
+    return !!data;
+  } catch {
+    return false;
+  }
 }
 
 /**

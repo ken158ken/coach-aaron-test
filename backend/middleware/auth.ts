@@ -11,7 +11,7 @@
 
 import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db } from "../db/index.js";
 
 /**
  * JWT Payload 介面
@@ -119,14 +119,18 @@ export const requireAdmin = async (
       return;
     }
 
-    const { data, error } = await supabaseAdmin
-      .from("admin_whitelist")
-      .select("*")
-      .eq("email", userEmail)
-      .eq("is_active", true)
-      .single();
+    // 舊程式 `if (error || !data) → 403`:查詢失敗也是 403(不是 500)→ catch 一律當作「不是管理員」
+    let data: unknown = null;
+    try {
+      data = await db.maybeOne(
+        `SELECT * FROM admin_whitelist WHERE email = $1 AND is_active = true`,
+        [userEmail],
+      );
+    } catch {
+      data = null;
+    }
 
-    if (error || !data) {
+    if (!data) {
       res.status(403).json({ error: "無管理員權限" });
       return;
     }
