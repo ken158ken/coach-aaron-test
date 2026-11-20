@@ -1,0 +1,68 @@
+# aaron-coach 純 PG 改寫 — 本機開發 / 對照環境(拋棄式)
+#
+# - 只綁 127.0.0.1;不接任何正式 docker 網路;volume 拋棄式(dev/scripts/down.sh 會整組刪除)
+# - postgrest 只在這裡當「標準答案」(舊程式 supabase-js 的後端),**絕不進正式架構**
+# - 密碼由 dev/scripts/up.sh 產生在 dev/.env(0600,不進 git)
+name: aaron-pg-dev
+
+services:
+  pg:
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: ${PG_SUPERUSER_PASSWORD:?run dev/scripts/up.sh}
+      POSTGRES_DB: postgres
+      TZ: UTC
+      PGTZ: UTC
+    command:
+      - postgres
+      - -c
+      - timezone=UTC
+      - -c
+      - log_timezone=UTC
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=256MB
+      # 對照測試會大量建/刪資料,開發環境不需要 fsync 耐久性
+      - -c
+      - fsync=off
+      - -c
+      - synchronous_commit=off
+      - -c
+      - full_page_writes=off
+    ports:
+      - "127.0.0.1:${PG_PORT:-55432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    shm_size: 256mb
+
+  # 標準答案:版本對齊 Supabase 雲端最後公告的主版本(v14,2025-12 起推送;雲端實際小版本 W9 時從 API 根路徑確認)
+  postgrest:
+    image: postgrest/postgrest:v14.18
+    depends_on:
+      pg:
+        condition: service_healthy
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${AUTHENTICATOR_PASSWORD}@pg:5432/oracle
+      PGRST_DB_SCHEMAS: public
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_DB_EXTRA_SEARCH_PATH: public,extensions
+      # Supabase API 設定「Max rows」預設 1000(雲端是否改過 W9 確認)
+      PGRST_DB_MAX_ROWS: "1000"
+      PGRST_JWT_SECRET: ${PGRST_JWT_SECRET}
+      PGRST_DB_CHANNEL_ENABLED: "true"
+      PGRST_SERVER_PORT: "3000"
+      # 記錄 PostgREST 實際產生的 SQL(`docker compose logs postgrest`),改寫者可對照「標準答案到底跑了什麼」
+      PGRST_LOG_LEVEL: info
+      PGRST_LOG_QUERY: main-query
+    ports:
+      - "127.0.0.1:${PGRST_PORT:-55433}:3000"
+    restart: unless-stopped
+
+volumes:
+  pgdata:

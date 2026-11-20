@@ -66,3 +66,9 @@ mobile/**/GoogleService-Info.plist
 firebase-service-account.json
 *-firebase-adminsdk-*.json
 
+
+# pure-pg 對照環境(拋棄式;密碼與報表不進 git)
+dev/.env
+dev/.secrets/
+dev/out/
+dev/.baseline/

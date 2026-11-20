@@ -8,7 +8,8 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsx watch index.ts",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "test:db": "node --import tsx --test db/__tests__/*.test.ts"
   },
   "keywords": [],
   "author": "",
@@ -39,14 +40,15 @@
     "googleapis": "^171.4.0",
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.1.1",
+    "pg": "^8.20.0",
     "sharp": "^0.35.5",
     "typescript": "^5.7.0",
     "web-push": "^3.6.7"
   },
   "devDependencies": {
+    "@types/pg": "^8.15.0",
     "@types/sharp": "^0.31.1",
     "nodemon": "^3.1.11",
-    "pg": "^8.20.0",
     "tsx": "^4.19.0"
   }
 }
