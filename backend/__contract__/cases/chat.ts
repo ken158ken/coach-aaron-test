@@ -24,6 +24,7 @@ const NEW_CONV_TABLES = ["chat_participants"];
 
 /** chat.ts:212 / :466 的成員查詢原本沒有 order(PostgREST 實體順序);改寫後 ORDER BY cp.id(§3.5) */
 const LIST_PARTS_UNORDERED = [{ path: "$[*].participants", reason: "原成員查詢沒有 order,PostgREST 回實體順序,順序未定義" }];
+const USERS_UNORDERED = [{ path: "$", reason: "原 users 查詢沒有 order(PostgREST 實體順序;全量跑時 no-op UPDATE 會改變實體順序),順序未定義;改寫後 ORDER BY user_id" }];
 const DETAIL_PARTS_UNORDERED = [{ path: "$.participants", reason: "原成員查詢沒有 order,PostgREST 回實體順序,順序未定義" }];
 
 export default defineCases("chat", [
@@ -68,7 +69,8 @@ export default defineCases("chat", [
   { name: "訊息 limit 超過 100 被夾住", as: "member", method: "GET", path: `/api/chat/conversations/${C1}/messages?limit=500` },
   { name: "訊息 已離開的成員只看到離開前", as: "member2", method: "GET", path: `/api/chat/conversations/${L}/messages` },
   { name: "訊息 已離開的成員 + before", as: "member2", method: "GET", path: `/api/chat/conversations/${L}/messages?before=2026-11-17T06:00:00Z` },
-  { name: "訊息 before 格式錯 → 500", as: "member", method: "GET", path: `/api/chat/conversations/${C1}/messages?before=yesterday`, expectStatus: 500 },
+  { name: "訊息 before=yesterday(PG 特殊時間值,兩邊都接受)", as: "member", method: "GET", path: `/api/chat/conversations/${C1}/messages?before=yesterday` },
+  { name: "訊息 before 格式錯 → 500", as: "member", method: "GET", path: `/api/chat/conversations/${C1}/messages?before=not-a-date`, expectStatus: 500 },
   { name: "訊息 非成員 → 403", as: "empty", method: "GET", path: `/api/chat/conversations/${C1}/messages`, expectStatus: 403 },
   { name: "訊息 對話 id 格式錯", as: "member", method: "GET", path: "/api/chat/conversations/not-a-uuid/messages", expectStatus: 403 },
 
@@ -106,18 +108,18 @@ export default defineCases("chat", [
   { name: "移成員 userId 非數字 → 500", as: "coach", method: "DELETE", path: `/api/chat/conversations/${C2}/members/abc`, write: true, expectStatus: 500 },
 
   // ---- 找用戶 ----
-  { name: "搜尋使用者", as: "member", method: "GET", path: "/api/chat/users/search?q=member" },
-  { name: "搜尋使用者 沒給 q(前 20 位,不含自己)", as: "coach", method: "GET", path: "/api/chat/users/search" },
-  { name: "搜尋使用者 中文 display_name", as: "member", method: "GET", path: "/api/chat/users/search?q=%E9%99%B3" },
-  { name: "搜尋使用者 只有被移除的字元(%)→ 全部", as: "member", method: "GET", path: "/api/chat/users/search?q=%25" },
-  { name: "搜尋使用者 無結果", as: "member", method: "GET", path: "/api/chat/users/search?q=zzz-nobody" },
+  { name: "搜尋使用者", as: "member", method: "GET", path: "/api/chat/users/search?q=member", unordered: USERS_UNORDERED },
+  { name: "搜尋使用者 沒給 q(前 20 位,不含自己)", as: "coach", method: "GET", path: "/api/chat/users/search", unordered: USERS_UNORDERED },
+  { name: "搜尋使用者 中文 display_name", as: "member", method: "GET", path: "/api/chat/users/search?q=%E9%99%B3", unordered: USERS_UNORDERED },
+  { name: "搜尋使用者 只有被移除的字元(%)→ 全部", as: "member", method: "GET", path: "/api/chat/users/search?q=%25", unordered: USERS_UNORDERED },
+  { name: "搜尋使用者 無結果", as: "member", method: "GET", path: "/api/chat/users/search?q=zzz-nobody", unordered: USERS_UNORDERED },
   {
-    name: "搜尋使用者 含 *", as: "coach", method: "GET", path: "/api/chat/users/search?q=member*amy",
+    name: "搜尋使用者 含 *", as: "coach", method: "GET", path: "/api/chat/users/search?q=member*amy", unordered: USERS_UNORDERED,
     knownDiff: { id: "KD-02", reason: "PostgREST ilike 的 * 是萬用字元;新程式參數化 ILIKE,* 是字面" },
   },
   { name: "搜尋使用者 未登入 → 401", method: "GET", path: "/api/chat/users/search?q=a", expectStatus: 401 },
 
   // ---- 管理員清單 ----
-  { name: "管理員清單", as: "member", method: "GET", path: "/api/chat/admins" },
+  { name: "管理員清單", as: "member", method: "GET", path: "/api/chat/admins", unordered: USERS_UNORDERED },
   { name: "管理員清單 未登入 → 401", method: "GET", path: "/api/chat/admins", expectStatus: 401 },
 ]);

@@ -928,12 +928,14 @@ router.get(
       // 原本 .or("username.ilike.%s%,display_name.ilike.%s%"):改成參數化 ILIKE(KD-02:`*` 不再是萬用字元)
       const safe = q.replace(/[%_,()]/g, "");
       const pattern = q ? likePattern(safe) : null;
-      // 原本沒有 order(.limit(20) 取實體順序前 20 筆)→ 照抄不加 ORDER BY
+      // 原本沒有 order(.limit(20) 取實體順序的前 20 筆,順序 / 取哪 20 筆都未定義)→ 加 ORDER BY user_id 讓結果穩定
+      // (§3.5;對照案例列為無序)
       const data = await db.many<RawUser>(
         `SELECT user_id, username AS name, display_name, email, avatar_url
            FROM users
           WHERE user_id <> $1
             AND ($2::text IS NULL OR username ILIKE $2 OR display_name ILIKE $2)
+          ORDER BY user_id
           LIMIT 20`,
         [me, pattern],
       );
@@ -968,7 +970,8 @@ router.get(
         return;
       }
       const users = await db.many<{ email: string | null; [k: string]: unknown }>(
-        `SELECT user_id, username AS name, display_name, email, avatar_url FROM users WHERE email = ANY($1::text[])`,
+        // 原本沒有 order(實體順序)→ 加 ORDER BY user_id(§3.5;對照案例列為無序)
+        `SELECT user_id, username AS name, display_name, email, avatar_url FROM users WHERE email = ANY($1::text[]) ORDER BY user_id`,
         [emails],
       );
 
