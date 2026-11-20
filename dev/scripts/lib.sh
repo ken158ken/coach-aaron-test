@@ -15,6 +15,7 @@ ensure_env() {
 # aaron-coach pure-pg 對照環境(拋棄式)。由 dev/scripts/up.sh 產生,0600,不進 git。
 PG_PORT=55432
 PGRST_PORT=55433
+PGRST_CAND_PORT=55435
 PG_SUPERUSER_PASSWORD=$(gen_secret 40)
 AUTHENTICATOR_PASSWORD=$(gen_secret 40)
 APP_PASSWORD=$(gen_secret 40)

@@ -26,10 +26,12 @@ DROP SCHEMA IF EXISTS auth CASCADE;
 DROP SCHEMA IF EXISTS storage CASCADE;
 DROP SCHEMA IF EXISTS extensions CASCADE;
 
-REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated, service_role;
-REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon, authenticated, service_role;
-REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM anon, authenticated, service_role;
-REVOKE USAGE ON SCHEMA public FROM anon, authenticated, service_role;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon, authenticated;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM anon, authenticated;
+REVOKE USAGE ON SCHEMA public FROM anon, authenticated;
+-- service_role 的授權**暫時保留**:只給 compose 的 postgrest-cand(過渡期:NEW 裡還沒改寫的 supabase-js 呼叫
+-- 落在 cand)。正式架構沒有這個角色;全部改寫完後這段可刪(scripts/check-db-calls.mjs --strict 通過時)。
 
 GRANT USAGE ON SCHEMA public TO aaron_app_dev;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO aaron_app_dev;

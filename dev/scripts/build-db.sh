@@ -26,7 +26,7 @@ GRANT anon, authenticated, service_role TO authenticator;
 SQL
 
 echo "== 重建 aaron_ref / oracle / cand"
-"${COMPOSE[@]}" stop postgrest >/dev/null 2>&1 || true
+"${COMPOSE[@]}" stop postgrest postgrest-cand >/dev/null 2>&1 || true
 for db in oracle cand aaron_ref; do
   psql_db postgres -c "DROP DATABASE IF EXISTS $db WITH (FORCE)"
 done
@@ -63,7 +63,7 @@ psql_db postgres -c "ALTER DATABASE oracle SET timezone TO 'UTC'" -c "ALTER DATA
 psql_db cand -1 <"$DEV_DIR/schema/90-cand-strip-supabase.sql"
 psql_db cand -c "SELECT _dev.take_snapshot()" >/dev/null
 
-"${COMPOSE[@]}" up -d postgrest >/dev/null
+"${COMPOSE[@]}" up -d postgrest postgrest-cand >/dev/null 2>&1
 echo "== 完成"
 psql_db cand -Atc "SELECT 'cand:   '||count(*)||' 張表, RLS 開著的表 '||count(*) FILTER (WHERE c.relrowsecurity)||', policy '||(SELECT count(*) FROM pg_policies) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r'"
 psql_db oracle -Atc "SELECT 'oracle: '||count(*)||' 張表, RLS 開著的表 '||count(*) FILTER (WHERE c.relrowsecurity)||', policy '||(SELECT count(*) FROM pg_policies) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r'"

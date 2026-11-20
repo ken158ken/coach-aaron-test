@@ -9,7 +9,9 @@
     "start": "node dist/index.js",
     "dev": "tsx watch index.ts",
     "test": "echo \"Error: no test specified\" && exit 1",
-    "test:db": "node --import tsx --test db/__tests__/*.test.ts"
+    "test:db": "node --import tsx --test db/__tests__/*.test.ts",
+    "contract": "node --import tsx __contract__/run.ts",
+    "check:db": "node ../scripts/check-db-calls.mjs"
   },
   "keywords": [],
   "author": "",

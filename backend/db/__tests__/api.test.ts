@@ -67,4 +67,6 @@ test("helpers:白名單識別字、排序、LIKE 跳脫、range", () => {
   assert.equal(likePattern("50%_off\\"), "%50\\%\\_off\\\\%");
   assert.deepEqual(rangeToLimit(0, 19), { limit: 20, offset: 0 });
   assert.deepEqual(rangeToLimit(20, 39), { limit: 20, offset: 20 });
+  assert.deepEqual(rangeToLimit(NaN, NaN), { limit: 0, offset: 0 }, "?limit=abc → 0 列(同 PostgREST)");
+  assert.deepEqual(rangeToLimit(-20, -1), { limit: 0, offset: 0 }, "?page=0 → 0 列(同 PostgREST)");
 });

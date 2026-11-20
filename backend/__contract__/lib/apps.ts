@@ -1,0 +1,99 @@
+/**
+ * 起 OLD / NEW 兩個 Express 後端(各自一個 node 行程,tsx 直接跑 TypeScript)。
+ *   OLD = 基準版原始碼(dev/.baseline = 改寫前的 commit,git worktree)→ supabase-js → 閘道 → PostgREST → oracle
+ *   NEW = 目前工作目錄的 backend → db 模組 → cand(還沒改寫的檔:supabase-js → 閘道 → postgrest-cand → cand)
+ * 兩邊同一組 JWT_SECRET / CRON_SECRET / 假的第三方設定,並以 no-egress 擋掉所有對外連線。
+ */
+import { spawn, type ChildProcess, execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, openSync, symlinkSync, lstatSync } from "node:fs";
+import { join } from "node:path";
+import { REPO_DIR, DEV_DIR, devEnv } from "./devenv.js";
+
+export const BASELINE_DIR = join(DEV_DIR, ".baseline");
+export const OUT_DIR = join(DEV_DIR, "out");
+
+/** 基準版:預設 = 本分支與 origin/main 的分岔點(= 改寫前的正式版);可用 CONTRACT_BASELINE_REF 覆寫 */
+export function ensureBaseline(): string {
+  const ref = process.env.CONTRACT_BASELINE_REF
+    || execFileSync("git", ["-C", REPO_DIR, "merge-base", "HEAD", "origin/main"], { encoding: "utf8" }).trim();
+  if (!existsSync(BASELINE_DIR)) {
+    execFileSync("git", ["-C", REPO_DIR, "worktree", "add", "--detach", BASELINE_DIR, ref], { stdio: "ignore" });
+  } else {
+    execFileSync("git", ["-C", BASELINE_DIR, "checkout", "--detach", "-q", ref], { stdio: "ignore" });
+  }
+  // 依賴沿用目前 backend/node_modules(基準版的套件是它的子集;@supabase/supabase-js 兩邊都有)
+  const nm = join(BASELINE_DIR, "backend", "node_modules");
+  if (!existsSync(nm)) {
+    try { lstatSync(nm); } catch { symlinkSync(join(REPO_DIR, "backend", "node_modules"), nm, "dir"); }
+  }
+  return ref;
+}
+
+export interface AppProc {
+  name: "old" | "new";
+  port: number;
+  proc: ChildProcess;
+  base: string;
+}
+
+export const CRON_SECRET = "contract-cron-secret-0123456789abcdef";
+
+function commonEnv(): NodeJS.ProcessEnv {
+  const env = devEnv();
+  return {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    NODE_ENV: "test",
+    JWT_SECRET: env.APP_JWT_SECRET,
+    CRON_SECRET,
+    FRONTEND_URL: "http://127.0.0.1:5173",
+    SITE_URL: "https://aaron-coach.example.test",
+    OAUTH_CALLBACK_BASE_URL: "http://127.0.0.1:5173",
+    COACH_EMAIL: "coach.aaron@example.test",
+    DEVELOPER_EMAIL: "admin.dev@example.test",
+    INDEXNOW_DISABLED: "1",
+    SUPABASE_ANON_KEY: env.ANON_KEY,
+    SUPABASE_SERVICE_KEY: env.SERVICE_KEY,
+    TZ: "Asia/Taipei", // 刻意不是 UTC:確保兩邊都不依賴容器時區(舊程式在 Vercel 是 UTC,這裡壓力測試)
+  };
+}
+
+export async function startApp(name: "old" | "new", port: number, gatewayPort: number): Promise<AppProc> {
+  mkdirSync(OUT_DIR, { recursive: true });
+  const env = devEnv();
+  const backendDir = name === "old" ? join(BASELINE_DIR, "backend") : join(REPO_DIR, "backend");
+  const tsx = join(REPO_DIR, "backend", "node_modules", "tsx", "dist", "esm", "index.mjs");
+  const noEgress = join(REPO_DIR, "backend", "__contract__", "lib", "no-egress.mjs");
+  const log = openSync(join(OUT_DIR, `${name}.log`), "w");
+  const proc = spawn(process.execPath, ["--import", tsx, "--import", noEgress, "index.ts"], {
+    cwd: backendDir,
+    env: {
+      ...commonEnv(),
+      PORT: String(port),
+      SUPABASE_URL: `http://127.0.0.1:${gatewayPort}`,
+      ...(name === "new" ? { DATABASE_URL: env.CAND_URL, DB_APPLICATION_NAME: "contract-new" } : {}),
+    },
+    stdio: ["ignore", log, log],
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) throw new Error(`${name} 後端啟動失敗(exit ${proc.exitCode}),看 dev/out/${name}.log`);
+    try {
+      const r = await fetch(`${base}/api/health`);
+      if (r.ok) return { name, port, proc, base };
+    } catch { /* 還沒起來 */ }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  proc.kill("SIGTERM");
+  throw new Error(`${name} 後端 60 秒內沒起來,看 dev/out/${name}.log`);
+}
+
+export async function stopApp(a: AppProc): Promise<void> {
+  if (a.proc.exitCode !== null) return;
+  a.proc.kill("SIGTERM");
+  await new Promise<void>((ok) => {
+    const t = setTimeout(() => { a.proc.kill("SIGKILL"); ok(); }, 5000);
+    a.proc.once("exit", () => { clearTimeout(t); ok(); });
+  });
+}

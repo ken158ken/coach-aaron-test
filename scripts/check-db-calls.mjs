@@ -46,9 +46,7 @@ function walk(dir, out = []) {
 /** 名稱是 db 查詢函式的呼叫(db.query、t.one、client.query、tx.many …) */
 const DB_METHODS = new Set(["query", "one", "maybeOne", "many", "count", "exec"]);
 /** 樣板插值裡允許出現的白名單工具(回傳已驗證的 SQL 片段) */
-const SAFE_FRAGMENT_FNS = new Set([
-  "sqlIdent", "inList", "orderBy", "pageClause", "placeholders", "sqlFragment",
-]);
+const SAFE_FRAGMENT_FNS = new Set(["sqlIdent", "sqlIdentList", "orderBy", "patchSet"]);
 /** 允許插值的具名常數:全大寫(例如 const USER_COLS = "...")——規範要求 SQL 片段常數用全大寫命名 */
 const CONST_NAME = /^[A-Z][A-Z0-9_]*$/;
 
@@ -56,16 +54,43 @@ function exprText(node, sf) {
   return node.getText(sf).replace(/\s+/g, " ");
 }
 
+/** 檔內「名稱 → 宣告的初始值」;用來判斷 ${set.sql} 的 set 是不是 patchSet(...) 的結果 */
+let DECLS = new Map();
+function collectDecls(sf) {
+  DECLS = new Map();
+  const visit = (n) => {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+      const list = DECLS.get(n.name.text) ?? [];
+      // 只有 const 才算(let / var 之後可能被改成拼接字串)
+      const isConst = ts.isVariableDeclarationList(n.parent) && (n.parent.flags & ts.NodeFlags.Const) !== 0;
+      list.push(isConst ? n.initializer ?? null : null);
+      DECLS.set(n.name.text, list);
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+}
+/** 這個識別字在檔內的每個宣告,初始值都是安全片段(或白名單工具呼叫)? */
+function identBoundToSafe(name, seen = new Set()) {
+  if (seen.has(name)) return false;
+  seen.add(name);
+  const inits = DECLS.get(name);
+  if (!inits || !inits.length) return false;
+  return inits.every((i) => i && isSafeFragment(i, seen));
+}
+
 /** 判斷樣板插值 / 相加的一個運算元是否「安全」 */
-function isSafeFragment(node) {
+function isSafeFragment(node, seen = new Set()) {
   if (!node) return false;
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return true;
   if (ts.isNumericLiteral(node)) return true;
-  if (ts.isParenthesizedExpression(node)) return isSafeFragment(node.expression);
-  if (ts.isIdentifier(node)) return CONST_NAME.test(node.text);
+  if (ts.isParenthesizedExpression(node)) return isSafeFragment(node.expression, seen);
+  if (ts.isIdentifier(node)) return CONST_NAME.test(node.text) || identBoundToSafe(node.text, seen);
+  if (ts.isNonNullExpression(node)) return isSafeFragment(node.expression, seen);
   if (ts.isPropertyAccessExpression(node)) {
-    // 例如 COLS.USER(物件常數)
-    return CONST_NAME.test(node.name.text) || (ts.isIdentifier(node.expression) && CONST_NAME.test(node.expression.text));
+    // COLS.USER(物件常數),或 set.sql(set = patchSet(...))
+    if (CONST_NAME.test(node.name.text) || (ts.isIdentifier(node.expression) && CONST_NAME.test(node.expression.text))) return true;
+    return node.name.text === "sql" && ts.isIdentifier(node.expression) && identBoundToSafe(node.expression.text, seen);
   }
   if (ts.isCallExpression(node)) {
     const callee = node.expression;
@@ -73,13 +98,13 @@ function isSafeFragment(node) {
     return SAFE_FRAGMENT_FNS.has(name);
   }
   if (ts.isConditionalExpression(node)) {
-    return isSafeFragment(node.whenTrue) && isSafeFragment(node.whenFalse);
+    return isSafeFragment(node.whenTrue, seen) && isSafeFragment(node.whenFalse, seen);
   }
   if (ts.isTemplateExpression(node)) {
-    return node.templateSpans.every((s) => isSafeFragment(s.expression));
+    return node.templateSpans.every((s) => isSafeFragment(s.expression, seen));
   }
   if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    return isSafeFragment(node.left) && isSafeFragment(node.right);
+    return isSafeFragment(node.left, seen) && isSafeFragment(node.right, seen);
   }
   return false;
 }
@@ -110,8 +135,8 @@ function chainInfo(fromCall, sf) {
   return { table, methods, selectArg, top };
 }
 
-function scanFile(path) {
-  const src = readFileSync(path, "utf8");
+function scanFile(path, srcOverride) {
+  const src = srcOverride ?? readFileSync(path, "utf8");
   const sf = ts.createSourceFile(path, src, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
   const r = {
     file: relative(ROOT, path),
@@ -124,6 +149,7 @@ function scanFile(path) {
     dbCalls: 0,
   };
   const line = (n) => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+  collectDecls(sf);
 
   function visit(node) {
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -160,7 +186,7 @@ function scanFile(path) {
             if (badSpans.length) bad = badSpans.map((s) => "${" + exprText(s.expression, sf) + "}").join(", ");
           } else if (ts.isBinaryExpression(sqlArg) && !isSafeFragment(sqlArg)) {
             bad = "字串相加:" + exprText(sqlArg, sf).slice(0, 80);
-          } else if (ts.isIdentifier(sqlArg) && !CONST_NAME.test(sqlArg.text)) {
+          } else if (ts.isIdentifier(sqlArg) && !isSafeFragment(sqlArg)) {
             // 傳變數:只允許全大寫具名常數;小寫變數要人工確認 → 列為警告型問題
             bad = `SQL 參數是變數 ${sqlArg.text}(請改用全大寫具名常數,或直接寫字面 SQL)`;
           }
@@ -183,15 +209,40 @@ function scanApiJs() {
     if (!name.endsWith(".js")) continue;
     const src = readFileSync(join(dir, name), "utf8");
     const rest = (src.match(/rest\/v1/g) || []).length;
-    const fetchRest = (src.match(/fetchRest\s*\(/g) || []).length;
+    // api/*.js 的 PostgREST 呼叫都經檔內的 query(path) / queryWithFallback(...) 包裝:數呼叫次數(扣掉定義)
+    const calls = (src.match(/\bquery(?:WithFallback)?\s*\(/g) || []).length - (src.match(/function\s+query(?:WithFallback)?\s*\(/g) || []).length;
+    const fetchRest = calls;
     const sbEnv = (src.match(/SUPABASE_/g) || []).length;
     if (rest || fetchRest || sbEnv) out.push({ file: `api/${name}`, restV1: rest, fetchRestCalls: fetchRest, supabaseEnvRefs: sbEnv });
   }
   return out;
 }
 
+if (args.includes("--self-test")) {
+  // 檢查器自己的測試:每段程式碼預期的問題數
+  const samples = [
+    [0, "const r = await db.query(`SELECT * FROM t WHERE id = $1`, [id]);"],
+    [0, "const COLS = 'a, b'; await db.many(`SELECT ${COLS} FROM t`);"],
+    [0, "const set = patchSet(p, ['a'], 2); await db.one(`UPDATE t SET ${set.sql} WHERE id = $1`, [id, ...set.values]);"],
+    [0, "await db.many(`SELECT * FROM ${sqlIdent(tbl, ALLOWED)} LIMIT 1`);"],
+    [0, "const o = orderBy(q.sort, MAP, 'new'); await db.many(`SELECT * FROM t ORDER BY ${o}`);"],
+    [1, "await db.query(`SELECT * FROM t WHERE name = '${name}'`);"],
+    [1, "await db.query('SELECT * FROM t WHERE id = ' + id);"],
+    [1, "const where = 'x = ' + req.query.x; await db.many(`SELECT * FROM t WHERE ${where}`);"],
+    [1, "let sql = 'SELECT 1'; await t.query(sql);"],
+    [1, "const set = { sql: req.body.x }; await db.one(`UPDATE t SET ${set.sql}`);"],
+  ];
+  let bad = 0;
+  for (const [want, code] of samples) {
+    const got = scanFile("self-test.ts", code).unsafeSql.length;
+    if (got !== want) { bad++; console.log(`✗ 預期 ${want} 個問題,實際 ${got}:${code}`); }
+  }
+  console.log(bad ? `self-test 失敗 ${bad} 項` : `self-test 通過(${samples.length} 項)`);
+  process.exit(bad ? 1 : 0);
+}
+
 const files = walk(join(ROOT, "backend")).filter((p) => !p.includes(`${join("backend", "db")}/`) && !p.includes("/__contract__/"));
-const results = files.map(scanFile);
+const results = files.map((f) => scanFile(f));
 
 if (chainsFile) {
   const r = results.find((x) => x.file === chainsFile || x.file.endsWith(chainsFile));
@@ -229,7 +280,7 @@ if (asJson) {
   console.log(pad(`合計(${total.filesWithChains} 個檔還有 from 鏈)`, 42) + padl(total.chains, 7) + padl(total.storage, 9) + padl(total.realtime, 9) + padl(total.dbCalls, 8));
   if (api.length) {
     console.log("\n== api/*.js 直打 PostgREST ==");
-    for (const a of api) console.log(`${pad(a.file, 20)} rest/v1 字樣 ${a.restV1}、fetchRest() 呼叫 ${a.fetchRestCalls}、SUPABASE_* ${a.supabaseEnvRefs}`);
+    for (const a of api) console.log(`${pad(a.file, 20)} rest/v1 字樣 ${a.restV1}、query() 呼叫 ${a.fetchRestCalls}、SUPABASE_* ${a.supabaseEnvRefs}`);
   }
   console.log("\n== SQL 安全檢查(db.* 第一個參數不得拼接變數) ==");
   if (!total.unsafe) console.log("通過:0 個問題");

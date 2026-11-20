@@ -64,5 +64,25 @@ services:
       - "127.0.0.1:${PGRST_PORT:-55433}:3000"
     restart: unless-stopped
 
+  # 過渡期用:候選版(NEW)裡「還沒改寫的檔」仍用 supabase-js,經這個 PostgREST 打 **cand**(不是 oracle),
+  # 這樣 NEW 的所有讀寫都落在 cand,整庫差異比對才成立。全部改寫完後 NEW 就不會再呼叫它。
+  postgrest-cand:
+    image: postgrest/postgrest:v14.18
+    depends_on:
+      pg:
+        condition: service_healthy
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${AUTHENTICATOR_PASSWORD}@pg:5432/cand
+      PGRST_DB_SCHEMAS: public
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_DB_MAX_ROWS: "1000"
+      PGRST_JWT_SECRET: ${PGRST_JWT_SECRET}
+      PGRST_DB_CHANNEL_ENABLED: "true"
+      PGRST_SERVER_PORT: "3000"
+      PGRST_LOG_LEVEL: warn
+    ports:
+      - "127.0.0.1:${PGRST_CAND_PORT:-55435}:3000"
+    restart: unless-stopped
+
 volumes:
   pgdata:

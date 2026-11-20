@@ -64,3 +64,16 @@ BEGIN
                  coalesce(pk, 'x::text'), t) INTO res;
   RETURN res;
 END $$;
+
+-- 每張表內容的指紋(md5),runner 用來判斷「這個案例改了哪些表」
+CREATE OR REPLACE FUNCTION _dev.fingerprint() RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE r record; res jsonb := '{}'; h text;
+BEGIN
+  FOR r IN SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1 LOOP
+    EXECUTE format('SELECT md5(coalesce(string_agg(x::text, E''\n'' ORDER BY x::text), '''')) FROM public.%I x', r.relname) INTO h;
+    res := res || jsonb_build_object(r.relname, h);
+  END LOOP;
+  RETURN res;
+END $$;

@@ -51,10 +51,41 @@ export function likePattern(term: string, mode: "contains" | "prefix" | "suffix"
 /**
  * supabase-js `.range(from, to)`(含頭含尾)→ `LIMIT $n OFFSET $m` 的兩個數字。
  * `const { limit, offset } = rangeToLimit(from, to)` → SQL 寫 `LIMIT $3 OFFSET $4`,參數 [..., limit, offset]
+ *
+ * 不合法的輸入**對齊 PostgREST 14 實測**(__contract__/tools/postgrest-range-edge-cases.mts):
+ *   from / to 是 NaN、from < 0、to < from(例如 ?limit=abc、?page=0)→ PostgREST 回 0 列(count 照算)
+ *   → 這裡回 { limit: 0, offset: 0 }(不丟錯,呼叫端拿到空清單,與舊行為相同)。
+ *   from 是小數 → PostgREST 忽略 offset(= 0);筆數取整數部分。
+ *   offset 超過總筆數 → PostgREST 416 → 舊程式 500;新程式回空清單(刻意差異 KD-03)。
  */
 export function rangeToLimit(from: number, to: number): { limit: number; offset: number } {
-  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0) {
-    throw new DbError("usage", "USAGE", `rangeToLimit: 不合法的範圍 ${from}..${to}`);
+  if (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to < from) return { limit: 0, offset: 0 };
+  return { limit: Math.max(0, Math.trunc(to - from + 1)), offset: Number.isInteger(from) ? from : 0 };
+}
+
+/**
+ * 部分更新的 SET 清單(取代 `supabase.from(t).update(updateData)`,updateData 只放「有給的欄位」):
+ *
+ *   const set = patchSet(updateData, ["type", "icon", "label"], 2);   // 欄位白名單寫死在呼叫處;$1 留給 WHERE
+ *   if (!set) … // 沒有任何欄位 = 舊程式的空 PATCH:PostgREST 不更新、回 0 列(見規範 §6.2)
+ *   const row = await db.one(`UPDATE marquee_items SET ${set.sql} WHERE id = $1 RETURNING *`, [id, ...set.values]);
+ *
+ * - 值是 undefined 的鍵**略過**(與 supabase-js JSON.stringify 丟掉 undefined 相同);null 會寫入 NULL。
+ * - 鍵不在 allowed → 丟錯(程式寫錯,不是使用者輸入)。欄位名一律雙引號、依 allowed 的順序輸出(穩定)。
+ * - jsonb 欄位的值請先包 db.json();其餘型別交給 PG 的文字輸入轉換(與 PostgREST 的 json_populate_record 等價)。
+ */
+export function patchSet(
+  patch: Readonly<Record<string, unknown>>,
+  allowed: readonly string[],
+  firstParam: number,
+): { sql: string; values: unknown[] } | null {
+  for (const k of Object.keys(patch)) {
+    if (!allowed.includes(k)) throw new DbError("usage", "USAGE", `patchSet: 欄位「${k}」不在允許清單`);
   }
-  return { limit: Math.max(0, to - from + 1), offset: from };
+  const cols = allowed.filter((k) => Object.prototype.hasOwnProperty.call(patch, k) && patch[k] !== undefined);
+  if (cols.length === 0) return null;
+  return {
+    sql: cols.map((c, i) => `${sqlIdent(c, allowed)} = $${firstParam + i}`).join(", "),
+    values: cols.map((c) => patch[c]),
+  };
 }
