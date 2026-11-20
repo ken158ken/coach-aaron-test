@@ -51,6 +51,8 @@ load "$DEV_DIR/fixtures/10-fake-users.sql"
 load "$REPO_DIR/database/seed.sql"
 load "$REPO_DIR/database/test_data_rich.sql"
 for f in "$DEV_DIR"/fixtures/2*.sql; do load "$f"; done
+# 各組補的假資料(docs/改寫分工.md §2:fixtures/3N-<組>-*.sql);沒有檔案時 glob 不展開 → 跳過
+for f in "$DEV_DIR"/fixtures/3*.sql; do [[ -e "$f" ]] || continue; load "$f"; done
 
 echo "== 授權與快照"
 load "$DEV_DIR/schema/80-grants-and-snapshot.sql"
