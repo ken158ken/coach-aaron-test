@@ -81,7 +81,7 @@ router.get("/:id", async (req: Request, res: Response): Promise<void> => {
       return;
     }
     // 累計 view（不阻擋回應）
-    // 刻意差異 KD-G3-01:舊程式 `void supabaseAdmin…update()` 從未 await / then,
+    // 刻意差異 KD-08:舊程式 `void supabaseAdmin…update()` 從未 await / then,
     // postgrest-js 的查詢是 lazy 的 → 這條 UPDATE 從來沒送出,view_count 永遠不變。這裡真的寫入。
     db.query(`UPDATE lesson_videos SET view_count = $2 WHERE id = $1`, [id, (data.view_count || 0) + 1]).catch(
       (e) => logger.error("累計教學影片觀看數失敗", e as Error, { lessonId: id }),

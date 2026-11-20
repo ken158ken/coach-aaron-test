@@ -3,12 +3,19 @@ import { defineCases } from "../lib/define.js";
 
 const CLD = "https://res.cloudinary.com/daejq0zo9/image/upload/v1/test/a.jpg";
 
+/** 4 篇 published_at 相同的文章:原查詢 ORDER BY published_at DESC 平手 → 平手群組內順序未定義 */
+const TIED_UNORDERED = [{ path: "$.articles", reason: "4 篇 published_at 相同(seed now()),ORDER BY published_at DESC 平手時順序未定義(P-20)" }];
+
 export default defineCases("articles", [
   // GET /
-  { name: "公開列表 分頁", method: "GET", path: "/api/articles?page=1&limit=3" },
-  { name: "公開列表 第 2 頁", method: "GET", path: "/api/articles?page=2&limit=3" },
-  { name: "公開列表 預設", method: "GET", path: "/api/articles" },
-  { name: "公開列表 featured", method: "GET", path: "/api/articles?featured=true" },
+  // 假資料裡 5 篇公開文章有 4 篇 published_at 相同(seed.sql 用 now();id 1–4),第 5 篇(id 7)較舊。
+  // ORDER BY published_at DESC 平手時順序 / 「取哪幾篇」都未定義(既有問題清單 P-20)——整合時實測 limit=3 會隨機失敗
+  // (兩邊查詢計畫 / 實體列序不同時)。所以分頁切在平手群組的邊界(limit=4:第 1 頁 = 平手的 4 篇、第 2 頁 = id 7),
+  // 平手群組內標無序;仍嚴格比對每篇內容、count、頁與頁的分界。NEW 刻意不補 tie-breaker(§12.4)。
+  { name: "公開列表 分頁", method: "GET", path: "/api/articles?page=1&limit=4", unordered: TIED_UNORDERED },
+  { name: "公開列表 第 2 頁", method: "GET", path: "/api/articles?page=2&limit=4" },
+  { name: "公開列表 預設", method: "GET", path: "/api/articles", unordered: TIED_UNORDERED },
+  { name: "公開列表 featured", method: "GET", path: "/api/articles?featured=true", unordered: TIED_UNORDERED },
   { name: "公開列表 分類(不存在)", method: "GET", path: "/api/articles?category=%E4%B8%8D%E5%AD%98%E5%9C%A8" },
   { name: "公開列表 分類注入字元被消毒", method: "GET", path: "/api/articles?category=x%22,status.eq.draft" },
   { name: "公開列表 limit 非數字", method: "GET", path: "/api/articles?limit=abc" },

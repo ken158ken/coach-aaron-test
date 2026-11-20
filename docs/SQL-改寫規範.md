@@ -4,7 +4,9 @@
 > 本文件是改寫者的**唯一標準**。遇到本文件沒涵蓋的寫法:**停下來回報**(格式見 `docs/改寫分工.md` §5),不要自創。
 > 本文件裡標「實測」的行為,都在對照環境(PG 18.7 + PostgREST 14.18 + postgrest-js 2.91.1)跑過;重現方式附在各節。
 
-目錄:§0 一頁速查 · §1 環境與指令 · §2 型別與 JSON 形狀(為什麼不用管)· §3 讀取 · §4 錯誤處理 · §5 關聯嵌入 · §6 寫入 · §7 動態條件 / 動態識別字 · §8 對照測試案例 · §9 刻意差異與既有 bug · §10 不在這次範圍 · §11 審查清單
+目錄:§0 一頁速查 · §1 環境與指令 · §2 型別與 JSON 形狀(為什麼不用管)· §3 讀取 · §4 錯誤處理 · §5 關聯嵌入 · §6 寫入 · §7 動態條件 / 動態識別字 · §8 對照測試案例 · §9 刻意差異與既有 bug · §10 不在這次範圍 · §11 審查清單 · §12 整合定案(四組自行決定的做法統一)
+
+> 2026-11-21 整合:四組(G1–G4)已合併進 `pure-pg`,後端已無 `.from()` 查詢。§8(runner 新能力)、§9(KD 清單完整版)、§12(定案)是整合時補的;既有 bug 的彙整表在 `docs/既有問題清單.md`。
 
 ---
 
@@ -65,6 +67,9 @@ import { db, patchSet, rangeToLimit, likePattern, sqlIdent, badInputAsNull, isUn
 | 列出某檔每一條查詢鏈 | `node scripts/check-db-calls.mjs --chains routes/chat.ts --root dev/.baseline` |
 | 看 PostgREST 實際跑的 SQL(標準答案) | `docker compose -f dev/compose.yml --env-file dev/.env logs pg --since 1m \| grep -A2 "execute"` |
 | TypeScript 編譯 | `cd backend && npx tsc --noEmit -p .` |
+| **全套驗收(一條指令)** | `cd backend && npm run verify -- [--fresh] [--repeat 5]`(= `dev/scripts/verify-all.sh`:tsc → test:db → test:contract-lib → check:db self-test + `--strict` → runner ×N → api-js-compare → oauth-compare) |
+| 比對規則自我測試 | `cd backend && npm run test:contract-lib` |
+| 框架自我測試(故意弄髒 cand) | `npm run contract -- --case X --tamper-cand "UPDATE …"`(該案例必須變 ✗) |
 
 對照環境:PG `127.0.0.1:55432`(三個庫:`aaron_ref` 樣板、`oracle` 標準答案、`cand` 候選)、PostgREST `127.0.0.1:55433`(→ oracle)與 `:55435`(→ cand,過渡期給 NEW 裡還沒改寫的檔)。密碼在 `dev/.env`(0600,不進 git)。schema = 雲端真實 public 結構(`dev/schema/01-cloud-public-schema-20261121.sql`),資料全是假的(`dev/fixtures/`)。
 
@@ -373,7 +378,7 @@ ON CONFLICT (user_id, course_id) DO UPDATE
 
 ### 6.5 交易
 
-原程式沒有交易。多步寫入(例如 notes 搬移子樹、建立對話 + 成員)**可以**改用 `db.tx(async (t) => { … })`——這是改善,不改變正常路徑的結果;交易內只能用 `t.*`。單步寫入不要包交易。
+原程式沒有交易。多步寫入**可以**改用 `db.tx(async (t) => { … })`——正常路徑結果不變,但**錯誤路徑會不同**(整筆回滾),所以改成交易一律登記為刻意差異(KD-11)。交易內只能用 `t.*`。單步寫入不要包交易。整合定案見 §12.5。
 
 ---
 
@@ -450,6 +455,11 @@ export default defineCases("chat", [
 | `write` | 會寫資料庫。runner 在案例前把兩邊還原到快照,案例後比**整庫差異**。漏標會被抓出來(報表警告「讀取案例卻改了資料」) |
 | `headers` | 例:cron `{ authorization: "Bearer contract-cron-secret-0123456789abcdef" }` |
 | `unordered` / `ignore` | 只用在真的無序 / 真的隨機的欄位,**每條都要寫 reason**;審查會看 |
+| `ignoreColumns` | 資料庫欄位不比:`[{ column: "表.欄", reason }]`。只刪這一欄(該表其他欄、列數照比)。用在 `Date.now()` 填的欄、bcrypt 雜湊、`Math.random()` 代碼、並行寫入的 serial id |
+| `effects` | Storage / Realtime 副作用:`{ unordered: { reason }, ignore: [{ path, reason }] }`(`$` = 一筆副作用 `{kind, method, path, detail}`) |
+| `PARALLEL_NOTIFICATIONS` | `lib/define.ts` 匯出的現成設定(`...PARALLEL_NOTIFICATIONS`):`Promise.all` 一次寫多筆通知時用——只忽略 `notifications.id` 與廣播 payload 的 id、副作用不比先後 |
+| `multipart` | `multipart/form-data` 本體(與 `body` 互斥):`{ fields: {k: v}, files: [{ field, filename, contentType, data: "utf8" \| { base64 } }] }` |
+| `tables` | 只比這些表(**不要用來繞過比對**;整表比對已與列順序無關,單一欄位用 `ignoreColumns`) |
 | `knownDiff` | 預期不同(§9 的 KD 編號)。報表列為「≈ 刻意差異」 |
 
 **每個端點至少**:一個正常路徑(有資料)、一個權限 / 不存在 / 壞輸入、會寫的端點一個寫入案例;有分頁 / 篩選 / 搜尋參數的,各一個。案例需要的資料不夠 → 在 `dev/fixtures/` 新增 `3x-<檔名>.sql`(假資料、`@example.test`),重跑 `bash dev/scripts/up.sh`。**不改**別組已有的 fixture 列(會改到別組的預期結果);只新增。
@@ -463,6 +473,12 @@ export default defineCases("chat", [
 ### 8.3 比對規則(`__contract__/lib/compare.ts`)
 
 嚴格比對:HTTP 狀態碼、`content-type / cache-control / location / content-disposition / retry-after`、set-cookie 名稱、JSON 本體(值、型別、**物件鍵順序**)、Storage / Realtime 呼叫(經假閘道記錄)、寫入的表與寫入後的整列內容。只有三種正規化:①執行當下產生的時間(兩邊都晚於開始、相差 ≤ 5 秒)視為相同 ②新產生的 uuid 依出現順序編號 ③JWT 字串。其餘一律逐字。
+
+整合時補的規則(`lib/compare.ts` 規則 6、`run.ts`):
+- **整表比對與列順序無關**:dump 依主鍵排序,主鍵是 `gen_random_uuid()` 的表(chat_conversations、feedback_threads…)新列位置隨機 → 以前約 1/8~1/4 誤判。現在兩邊各自依「正規化後的內容」排序(新 uuid → `<UUID>`、當下時間 → `<NOW>` 只用來排序)再逐列嚴格比:列數、每欄值 / 型別 / 鍵順序、新 uuid 在各表之間的對應照樣全比。證明:`npm run test:contract-lib`(10 項,含改一欄 / 多一列 / 重複列 / uuid 對應錯 / id 配錯都會抓到)與 `--tamper-cand` 實測。
+- **每個寫入案例之後一律還原快照**(即使指紋沒變):no-op UPDATE 不改內容但改實體列序;沒有 ORDER BY 或 ORDER BY 有平手的查詢,回傳順序取決於實體列序。
+- **兩個庫的查詢計畫保持一致**:對照環境關掉 autovacuum(`dev/compose.yml`),統計只在 build-db 對樣板 `ANALYZE` 一次、複製給 oracle / cand。否則兩邊在不同時間點自動重算統計 → 計畫不同 → 平手列的順序不同(整合時 articles 分頁實測隨機失敗的原因)。
+- `ignoreColumns` / `effects` / `multipart` 見 §8.1。
 
 ### 8.4 OLD / NEW 是什麼
 
@@ -478,15 +494,22 @@ export default defineCases("chat", [
 
 | 編號 | 位置 | 舊行為 | 新行為 | 狀態 |
 |---|---|---|---|---|
-| KD-01 | `routes/search.ts` 4 條 | 查不存在的欄位(`courses.id/title/description/thumbnail_url`、`articles.id/title/excerpt/slug/cover_image`、`courses(title)`、`articles(title, slug)`)→ 錯誤被吞、**永遠空結果**(雲端 schema 實測) | 改成真實欄位(`course_id/course_title/course_description/course_thumbnail_url`、`article_id/article_title/article_description/article_slug/article_thumbnail_url`…),回應的 JSON 鍵維持原程式組出來的形狀 | 第 2 組 |
-| KD-02 | 所有 `ilike` / `.or(ilike)` | 樣式裡的 `*` 是萬用字元 | 字面 `*` | 已實作(admin.ts) |
-| KD-03 | 所有 `count:"exact"` + `.range()` | offset 超過總數 → PostgREST 416 → 舊程式 500 | 200 + 空清單 + 正確 total | 已實作(admin.ts);各組照做 |
-| KD-04 | `routes/bookings.ts:432、:465、:521` | 嵌入 / 選取 `users.name`,雲端 users **沒有 name 欄**(實測)→ 教練「全部預約」「待審」**永遠 500**;核准預約時取名稱失敗(退回 email) | `username AS name`(沿用 chat.ts `name:username` 的慣例) | 第 1 組 |
-| KD-05 | `routes/export.ts:42、:112` | 選 `chat_conversations.name`,雲端欄位叫 **title** → 「匯出我的對話」**永遠 500** | `title AS name` | 第 1 組 |
-| KD-06 | 沒有上限的查詢 | PostgREST 最多 1000 列(頂層與每個嵌入) | 不截;會長大的表補 `LIMIT 1000`(§3.6) | 各組 |
-| KD-07 | 參數是 `undefined` | 送字串 `"undefined"`(整數欄 22P02、文字欄比對 "undefined") | `db` throw `USAGE` → 走錯誤分支 | db 模組 |
+| KD-01 | `routes/search.ts` 4 條 | 查不存在的欄位(`courses.id/title/description/thumbnail_url`、`articles.id/title/excerpt/slug/cover_image`、`courses(title)`、`articles(title, slug)`)→ 錯誤被吞、**永遠空結果**(雲端 schema 實測);多對一嵌入被當陣列讀 `[0]` → 結果標題永遠退回「課程」「文章」 | 改成真實欄位(`course_id/course_title/course_description/course_thumbnail_url`、`article_id/article_title/article_description/article_slug/article_thumbnail_url`…),回應的 JSON 鍵維持原程式組出來的形狀;嵌入改讀物件(標題正確);**只搜公開頁面本來看得到的資料**(published、未刪除、is_visible),加主鍵排序 | ✅ G2(3 案例) |
+| KD-02 | 所有 `ilike` / `.or(ilike)` | 樣式裡的 `*` 是萬用字元 | 字面 `*` | ✅ admin.ts、chat.ts(users/search) |
+| KD-03 | 所有 `count:"exact"` + `.range()` | offset 超過總數 → PostgREST 416 → 舊程式 500 | 200 + 空清單 + 正確 total | ✅ admin、articles、landing、feedback |
+| KD-04 | `routes/bookings.ts`(原 :432、:465、:521) | 嵌入 / 選取 `users.name`,雲端 users **沒有 name 欄**(實測)→ 教練「全部預約」「待審」**永遠 500**;核准預約時取名稱失敗(Google 事件標題退回「用戶」) | `username AS name`(沿用 chat.ts `name:username` 的慣例) | ✅ G1(7 案例) |
+| KD-05 | `routes/export.ts`(原 :42、:112) | 選 `chat_conversations.name`,雲端欄位叫 **title** → 「匯出我的對話」**永遠 500**、單一對話匯出**永遠 404** | `title AS name` | ✅ G1(8 案例) |
+| KD-06 | 沒有上限的查詢 | PostgREST 最多 1000 列(頂層與每個嵌入) | 不截;會長大的表補 `LIMIT 1000`(§3.6)。adminExport 全表匯出(原本 `.limit(5000)` 也被截在 1000)→ 照程式本意 | ✅ 各組(假資料 < 1000 列,對照看不出) |
+| KD-07 | 參數是 `undefined` | 送字串 `"undefined"`(整數欄 22P02、文字欄比對 "undefined") | `db` throw `USAGE` → 走錯誤分支 | ✅ db 模組 |
+| KD-08 | `routes/lessons.ts` GET /:id(原 G3 暫編 KD-G3-01) | `void supabaseAdmin…update()` 沒 await / then,postgrest-js 是 lazy 的 → view_count **從未累加** | 真的 `UPDATE … view_count + 1`(不阻擋回應) | ✅ G3(3 案例) |
+| KD-09 | `routes/chatCron.ts`「舊對話有沒有訊息」 | 逐列撈訊息、被截在 1000 列 → 訊息多於 1000 則的舊對話被誤判成空對話,**連訊息一起刪掉**(FK CASCADE) | `SELECT DISTINCT conversation_id`、不截 | ✅ G1(假資料規模看不出,靠審查) |
+| KD-10 | `routes/bookings.ts` `loadBusyIntervals` | 不看 error:查詢失敗 = 當作沒有忙碌區間 → 可能重複預約 | 錯誤往外丟 → 500(§4.2 ②) | ✅ G1(只在錯誤路徑,靠審查) |
+| KD-11 | 多步寫入改成交易:`notes.ts` 搬移頁面(本頁 + 子樹 ancestors)、刪頁(本頁 + 子樹);`feedback.ts` 建串(串 + 首則訊息)、刪整串(圖 / 訊息 / 串) | 逐條非交易:中途失敗留下半搬移的樹 / 空串;notes 子樹 > 300 頁時**本頁已搬、子樹沒動**就回 400 | `db.tx`:中途失敗整筆回滾;子樹過大 → 回滾後回 400(本頁不動) | ✅ G4(正常路徑相同;錯誤路徑靠審查) |
 
-`__contract__/tools/probe-selects.ts` 會把基準版每條字面值 select 丟給 PostgREST 試跑,列出在雲端 schema 上會失敗的查詢(目前就是上表 KD-01/04/05 的 9 條)。寫入類(insert/update 的欄位名)無法這樣靜態試跑 → 靠對照案例的寫入路徑。
+**沒有登記 KD、但屬於「錯誤路徑變得更嚴格」的改善**(§4.2 ②,正常資料下對照看不出差別,不另編號):原本不看 error、但拿到 null 會出錯或只是偷懶的讀取改成 throw → 500(例如 chat 對話列表的最後訊息查詢);auth.ts 的 `.single()` + `if (error || !data)` 改用 `badInputAsNull`(資料庫連線錯誤 → 500,不再當成「查無此人」,§12.2)。
+**刻意照舊、沒有修的既有 bug** → `docs/既有問題清單.md`(那裡也列了上面 KD 的修法與風險)。
+
+`__contract__/tools/probe-selects.ts` 會把基準版每條字面值 select 丟給 PostgREST 試跑,列出在雲端 schema 上會失敗的查詢(KD-01/04/05 的 9 條 + user.ts 的 `admin_whitelist.user_id`,見既有問題清單)。寫入類(insert/update 的欄位名)無法這樣靜態試跑 → 靠對照案例的寫入路徑。
 
 ---
 
@@ -507,3 +530,59 @@ export default defineCases("chat", [
 - [ ] 沒有新增 `backend/db/` 以外的共用資料存取工具;沒有改別組的檔
 - [ ] 保留原檔的換行格式(CRLF 的檔維持 CRLF:`file backend/routes/x.ts` 看)
 - [ ] 錯誤分支的回應本體逐字照抄
+
+---
+
+## 12. 整合定案(2026-11-21,四組「規範沒涵蓋而自行決定」的做法統一)
+
+整合時把四組的做法逐項對過;一致的直接寫成規則,不一致的已改成同一種寫法(改了哪裡寫在每條後面)。
+
+### 12.1 INSERT / UPDATE 之後要帶嵌入 → data-modifying CTE
+
+```sql
+WITH r AS (
+  INSERT INTO course_reviews (…) VALUES (…) RETURNING *      -- 或 UPDATE … RETURNING *
+)
+SELECT r.*, (SELECT to_jsonb(x) FROM (SELECT users.display_name, … FROM users WHERE users.user_id = r.user_id) x) AS users
+  FROM r
+```
+- 別名用表的縮寫(`r` / `t` / `p`),主查詢 `SELECT 別名.*, 嵌入… FROM 別名`。嵌入照 §5。
+- 語意與 PostgREST 相同(它也是 `WITH pgrst_source AS (INSERT … RETURNING …) SELECT … 嵌入`):嵌入子查詢看到的是**語句開始前**的快照——嵌入別的表沒差;若要嵌入「同一張剛寫入的表」→ 回報。
+- 用在:articles 留言新增、courses 評論新增 / 更新、landing 專案更新。三處寫法一致。
+
+### 12.2 原本不看 error 的查詢(§4.2 的補充)
+
+| 情況 | 定案 | 現況 |
+|---|---|---|
+| 讀取,錯誤時舊程式「當作沒有」並正常回應 | `try/catch`(或 `.catch(() => null/[])`)回同樣的空值;記 log 可選 | 各組一致 |
+| 寫入,錯誤時舊程式照樣回成功(更新 last_login_at、縮圖回寫、reorder 每筆、callback 存 token…) | `try/catch` 吞掉,**必須記 log**(`logger.warn` / 檔內既有的 `console.warn`)——舊程式完全無聲,新程式至少留下紀錄,回應不變 | 整合時補齊:`auth.ts` last_login_at、`videos.ts` 縮圖回寫 ×3、reorder(原本是無聲 `.catch(() => undefined)`) |
+| `.single()` + `if (error \|\| !data) → 404/401` | `badInputAsNull(db.maybeOne(…))`;資料庫連線 / 逾時 → 500(§4.3) | 整合時統一:`auth.ts` 原本自訂 `maybeOneOrNull`(吞掉**所有**錯誤)→ 改成 `badInputAsNull`(6 處,都是 UNIQUE 欄位條件) |
+| 舊程式不看 error、拿到 null 會讓結果變錯(例如忙碌區間) | throw → 500,登記 KD(KD-10) | |
+
+### 12.3 陣列寫入 / jsonb / 數字
+
+- 陣列 insert / upsert 一律 `json_populate_recordset(null::表, $1::json)`(§6.1),參數 `db.json(rows)`;upsert 再接 `ON CONFLICT (…) DO UPDATE SET 每個給的欄 = EXCLUDED.欄`。用在 chat(建 DM / 群組、加成員)、videos 批量新增、courses / auth / oauth 售價可見性、landing 欄位值。一致。
+- jsonb 欄位值是 `null` / `undefined` → 傳 **SQL NULL**(`null`),**不要** `db.json(null)`(那會寫成 jsonb `'null'`,PostgREST 寫的是 SQL NULL)。各檔的小函式(`articles.aeoParam`、`courses.jsonbParam`、`lessons.transcriptParam`、`oauth` raw_profile)都照這條,語意一致。
+- `Number(x)` 放進寫入的**純量參數**:supabase-js 以 JSON 送出 → `NaN` / `Infinity` 變 `null`;pg 參數會送字串 `'NaN'`(整數欄 22P02、numeric 欄甚至寫入 NaN)。值可能不是有限數時,照 `landing.ts` 的 `jsonNumber(n)`(`Number.isFinite(n) ? n : null`)轉;已驗證過(`isNaN` 檢查後才用)的不必。走 `json_populate_recordset` 的陣列寫入自動得到同樣行為(JSON 序列化)。
+
+### 12.4 排序:補 ORDER BY 與 unordered 的標註
+
+- 原查詢**沒有 order**、結果會回給前端(清單、子陣列)或「取哪幾筆」受實體順序影響(`LIMIT` 無 ORDER BY):**可以**在最後加 `ORDER BY 主鍵`;不加也可以。兩種都**必須**在對照案例標 `unordered`,reason 統一寫「原查詢沒有 order(PostgREST 實體順序),順序未定義;改寫後 ORDER BY <主鍵>」(沒加就寫「改寫後同樣沒有 ORDER BY」)。`LIMIT` 無 ORDER BY 的「取哪幾筆」本身未定義 → 列進既有問題清單。
+- 原查詢**有 order 但可能平手**(例如 `published_at` 相同):**不要**在 NEW 自己補 tie-breaker(要穩定排序是功能變更 → 既有問題清單 P-20)。平手時兩邊的順序與「分頁取到哪幾筆」都未定義,對照案例要**把分頁切在平手群組的邊界**、平手群組標 `unordered`(範例:`cases/articles.ts` 的 `TIED_UNORDERED`,limit=4 剛好是 4 篇同時間的文章)。
+- 只在伺服器內部用、順序不影響結果的查詢(白名單 email 清單、存在檢查、通知對象):不加。
+
+### 12.5 交易
+
+- 改成 `db.tx` 的(KD-11):notes 搬移頁面 / 刪頁、feedback 建串 / 刪整串。
+- **刻意不改**的:chat 建 DM / 群組(建對話 → 插成員)、notes 建筆記本(三步,040 欄位容錯重試在交易內做不到)、刪筆記本的連帶軟刪頁。chat 那條的錯誤路徑(留下空對話)有對照案例鎖住舊行為,修不修由既有問題工作包決定(P-15)。
+- 新的多步寫入要改交易 → 登記 KD,並在對照案例或回報寫清楚錯誤路徑的差別。
+
+### 12.6 對照案例的寫法
+
+- 並行寫多筆通知:`...PARALLEL_NOTIFICATIONS`(§8.1),不要自己縮小 `tables`。
+- 隨機 / 依時間的資料庫欄:`ignoreColumns`(只那一欄)。不要用 `tables` 繞過整張表。
+- 只能靠審查的路徑(對外 API 成功後才執行的寫入、Storage 成功上傳、錯誤注入)→ 案例檔開頭註明,並列進 `docs/既有問題清單.md` 末段的「對照測試沒涵蓋的路徑」。
+
+### 12.7 `check:db` 的 SQL 參數規則(整合時補強)
+
+第一個參數不論形式(樣板、相加、變數、三元運算子、`OBJ[key]` 查表、函式呼叫、屬性存取)都要能證明只由**字面 / 全大寫常數 / 白名單工具**組成;全大寫常數若在檔內宣告,宣告必須是 `const` 且初始值本身安全;`db.tx(async (q) => …)` 的參數名一律當查詢物件檢查;`api/*.js` 也掃。包一層函式傳 SQL 字串進去(`selectRows(label, sql)`)檢查器證明不了 → 改成在呼叫處寫 `(db) => db.many(\`…\`)`(api/sitemap.js 已改)。

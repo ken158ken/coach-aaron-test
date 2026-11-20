@@ -8,9 +8,31 @@ bash dev/scripts/reset.sh     # 資料還原到快照(秒級)
 bash dev/scripts/down.sh      # 整組刪除(容器 + volume)
 cd backend && npm run test:db # db 模組:型別 / 介面 / 與 PostgREST 逐字比對
 cd backend && npm run contract            # 對照測試(OLD vs NEW),報表 dev/out/contract-latest.{md,json,html}
+cd backend && npm run verify -- --fresh --repeat 5   # 全套驗收:重建 → tsc → 單元測試 → check:db → runner ×5 → api-js / oauth 比對
 ```
 
-平行改寫:每個 worktree 用不同的 `DEV_SLOT`(0–4),第一次 `DEV_SLOT=N bash dev/scripts/up.sh` 寫進該 worktree 的 `dev/.env`,compose 專案名(`aaron-pg-devN`)與所有埠(+N×100)自動錯開。
+## 對照 runner 的能力(2026-11-21 整合後)
+
+案例欄位的完整說明在 `docs/SQL-改寫規範.md` §8.1;這裡是速查。
+
+| 需求 | 寫法 |
+|---|---|
+| 會寫資料庫 | `write: true`(案例前還原快照、案例後比整庫差異;案例後也一律還原,讀取案例不受 no-op UPDATE 改變實體列序影響) |
+| 新列主鍵是隨機 uuid | 不用做任何事:整表比對**與列順序無關**(依正規化內容排序後逐列嚴格比) |
+| 某個資料庫欄位是隨機 / 依時間(`Date.now()`、bcrypt、`Math.random()`) | `ignoreColumns: [{ column: "表.欄", reason }]`(只刪那一欄) |
+| `Promise.all` 一次寫多筆通知 | `...PARALLEL_NOTIFICATIONS`(`lib/define.ts`;忽略 notifications.id 與廣播 payload id、副作用不比先後) |
+| 其他副作用無序 / 要忽略某路徑 | `effects: { unordered: { reason }, ignore: [{ path: "$.detail…", reason }] }` |
+| 上傳檔案 | `multipart: { fields: { kind: "thumb" }, files: [{ field: "file", filename: "a.png", contentType: "image/png", data: { base64: "…" } }] }` |
+| 回應本體的無序陣列 / 隨機欄位 | `unordered` / `ignore`(路徑語法 `$.a[*].b`) |
+| 預期不同(修掉既有 bug) | `knownDiff: { id: "KD-xx", reason }`(`docs/SQL-改寫規範.md` §9) |
+
+證明比對沒有被放鬆:
+- `cd backend && npm run test:contract-lib`(`__contract__/lib/__tests__/compare.test.ts`:改一欄 / 多一列 / 重複列 / uuid 對應錯 / id 配錯 / 時間差 > 5 秒 / 型別 / 鍵順序都要抓到)
+- `npm run contract -- --file chat --case 建群組 --tamper-cand "UPDATE chat_conversations SET title = title || 'x' WHERE created_at > now() - interval '1 minute'"` → 該案例必須 ✗
+
+全套 runner 打不到的兩支另有比對工具(`npm run verify` 會一起跑):`__contract__/tools/api-js-compare.ts`(api/*.js)、`__contract__/tools/oauth-compare.ts`(utils/oauth.ts 直接呼叫)。
+
+平行改寫:每個 worktree 用不同的 `DEV_SLOT`(0–4;四組改寫已於 2026-11-21 合併,slot 1–4 已 `down.sh` 清除,目前只用 slot 0),第一次 `DEV_SLOT=N bash dev/scripts/up.sh` 寫進該 worktree 的 `dev/.env`,compose 專案名(`aaron-pg-devN`)與所有埠(+N×100)自動錯開。
 
 ## 組成
 

@@ -215,7 +215,7 @@ router.post(
           // 舊程式不看這條 update 的 error
           await db
             .query(`UPDATE videos SET thumbnail_url = $2 WHERE video_id = $1`, [inserted.video_id, finalUrl])
-            .catch(() => undefined);
+            .catch((e) => console.warn('Update video thumbnail_url failed (ignored, same as before):', e instanceof Error ? e.message : e));
           inserted.thumbnail_url = finalUrl;
         } catch (err) {
           console.error(
@@ -269,7 +269,7 @@ router.post(
             // 舊程式不看這條 update 的 error
             await db
               .query(`UPDATE videos SET thumbnail_url = $2 WHERE video_id = $1`, [data.video_id, finalUrl])
-              .catch(() => undefined);
+              .catch((e) => console.warn('Update video thumbnail_url failed (ignored, same as before):', e instanceof Error ? e.message : e));
             data.thumbnail_url = finalUrl;
           } catch (err) {
             console.error('Finalize thumbnail failed:', err);
@@ -279,7 +279,7 @@ router.post(
           // 舊程式不看這條 update 的 error
           await db
             .query(`UPDATE videos SET thumbnail_url = $2 WHERE video_id = $1`, [data.video_id, thumbnail])
-            .catch(() => undefined);
+            .catch((e) => console.warn('Update video thumbnail_url failed (ignored, same as before):', e instanceof Error ? e.message : e));
           data.thumbnail_url = thumbnail;
         }
       }
@@ -360,7 +360,7 @@ router.put(
         if (!set) continue;
         await db
           .query(`UPDATE videos SET ${set.sql} WHERE video_id = $1`, [item.id ?? null, ...set.values])
-          .catch(() => undefined);
+          .catch((e) => console.warn('Reorder video failed (skipped, same as before):', item.id, e instanceof Error ? e.message : e));
       }
 
       res.json({ success: true });

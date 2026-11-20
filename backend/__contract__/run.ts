@@ -7,6 +7,7 @@
  *   npm run contract -- --case 分頁                       # 案例名稱包含「分頁」
  *   npm run contract -- --coverage                       # 只印端點涵蓋率(不起後端)
  *   npm run contract -- --verbose                        # 失敗時印完整兩邊本體
+ *   npm run contract -- --case X --tamper-cand "UPDATE …" # 框架自我測試:寫入案例後故意改 cand,確認會被判失敗
  *
  * 前提:dev 對照環境已起(bash dev/scripts/up.sh)。報表:dev/out/contract-latest.{md,json,html}。
  * 結束碼:有任何 FAIL → 1。
@@ -19,7 +20,7 @@ import { devEnv, REPO_DIR } from "./lib/devenv.js";
 import { Gateway, type SideEffect } from "./lib/gateway.js";
 import { ensureBaseline, startApp, stopApp, OUT_DIR, type AppProc } from "./lib/apps.js";
 import { sides } from "./lib/dbstate.js";
-import { newCtx, normalize, sortUnordered, dropIgnored, deepDiff, setFreshSince, type Diff } from "./lib/compare.js";
+import { newCtx, normalize, sortUnordered, dropIgnored, deepDiff, setFreshSince, compareRowSets, canonicalSort, type Diff } from "./lib/compare.js";
 import { tokenFor, type CaseFile, type ContractCase } from "./lib/define.js";
 import { listEndpoints, matchEndpoint } from "./lib/endpoints.js";
 
@@ -28,6 +29,11 @@ const arg = (k: string) => { const i = argv.indexOf(k); return i >= 0 ? argv[i +
 const flag = (k: string) => argv.includes(k);
 // 埠依 dev/.env 的 CONTRACT_PORT_BASE(DEV_SLOT 錯開),平行跑的 worktree 不會撞
 const PORT_BASE = Number(devEnv().CONTRACT_PORT_BASE || 55432);
+/**
+ * --tamper-cand "<SQL>":框架自我測試用。每個寫入案例在請求後、比對前,對 **cand** 多跑這條 SQL(例如改一列),
+ * 用來證明比對沒有被放鬆(該案例必須變成 ✗)。只在對照環境;正常跑不要帶。
+ */
+const TAMPER_CAND = arg("--tamper-cand");
 const PORTS = { oldApp: PORT_BASE + 9, newApp: PORT_BASE + 10, oldGw: PORT_BASE + 19, newGw: PORT_BASE + 20 };
 
 interface Resp { status: number; headers: Record<string, string>; body: unknown; raw: string; bytes: number }
@@ -54,8 +60,10 @@ const KEEP_HEADERS = ["content-type", "cache-control", "location", "content-disp
 async function send(base: string, c: ContractCase, token: string | null, ip: string): Promise<Resp> {
   const headers: Record<string, string> = { "x-forwarded-for": ip, ...(c.headers ?? {}) };
   if (token) headers.authorization = `Bearer ${token}`;
-  let body: string | undefined;
+  let body: string | FormData | undefined;
+  if (c.body !== undefined && c.multipart) throw new Error(`案例「${c.name}」同時有 body 與 multipart`);
   if (c.body !== undefined) { headers["content-type"] = "application/json"; body = JSON.stringify(c.body); }
+  if (c.multipart) body = buildMultipart(c.multipart); // content-type(含 boundary)由 fetch 自己帶
   const r = await fetch(base + c.path, { method: c.method, headers, body, redirect: "manual" });
   const buf = Buffer.from(await r.arrayBuffer());
   const h: Record<string, string> = {};
@@ -69,6 +77,16 @@ async function send(base: string, c: ContractCase, token: string | null, ip: str
   else if (/^(text\/|application\/xml)/.test(ct) || !ct) parsed = raw;
   else parsed = { binary: true, sha256: createHash("sha256").update(buf).digest("hex"), bytes: buf.length };
   return { status: r.status, headers: h, body: parsed, raw, bytes: buf.length };
+}
+
+function buildMultipart(m: NonNullable<ContractCase["multipart"]>): FormData {
+  const fd = new FormData();
+  for (const [k, v] of Object.entries(m.fields ?? {})) fd.append(k, v);
+  for (const f of m.files ?? []) {
+    const bytes = typeof f.data === "string" ? Buffer.from(f.data, "utf8") : Buffer.from(f.data.base64, "base64");
+    fd.append(f.field, new Blob([bytes], { type: f.contentType }), f.filename);
+  }
+  return fd;
 }
 
 function changed(before: Record<string, string>, after: Record<string, string>): string[] {
@@ -128,6 +146,7 @@ async function main() {
     apps = await Promise.all([startApp("old", PORTS.oldApp, PORTS.oldGw), startApp("new", PORTS.newApp, PORTS.newGw)]);
     const [oldApp, newApp] = apps;
     console.log(`基準版 ${baseRef.slice(0, 8)} vs 工作目錄;${selected.length} 個案例\n`);
+    if (TAMPER_CAND) console.log(`⚠ 自我測試模式:每個寫入案例後對 cand 執行 ${TAMPER_CAND}\n`);
 
     let dirty = false;
     for (let i = 0; i < selected.length; i++) {
@@ -139,9 +158,12 @@ async function main() {
       const [ro, rn] = await Promise.all([send(oldApp.base, c, token, ip), send(newApp.base, c, token, ip)]);
       if (c.write) await new Promise((r) => setTimeout(r, 250)); // 等「回應後才做」的非同步寫入(通知等)
       const [effO, effN]: SideEffect[][] = [gwOld.takeEffects(), gwNew.takeEffects()];
+      if (TAMPER_CAND && c.write) await db.cand.pool.query(TAMPER_CAND); // 框架自我測試:故意弄髒 cand,應該要被抓到
       const [fo, fn] = await Promise.all([db.oracle.fingerprint(), db.cand.fingerprint()]);
       const chO = changed(db.oracle.baseline, fo), chN = changed(db.cand.baseline, fn);
-      if (chO.length || chN.length) dirty = true;
+      // 寫入案例之後一律還原(即使指紋沒變):no-op UPDATE 不改內容但會改實體列序,而「沒有 ORDER BY / ORDER BY 有平手」的
+      // 查詢回傳順序取決於實體列序 → 只在一邊發生時,後面的讀取案例會隨機不同(整合時的 articles 分頁平手、users 列表)。
+      if (c.write || chO.length || chN.length) dirty = true;
 
       const ctxO = newCtx(runStart, knownUuids), ctxN = newCtx(runStart, knownUuids);
       const unordered = (c.unordered ?? []).map((u) => u.path), ignore = (c.ignore ?? []).map((u) => u.path);
@@ -151,14 +173,27 @@ async function main() {
       if (ro.status !== rn.status) diffs.push({ path: "HTTP 狀態碼", old: ro.status, new: rn.status });
       diffs.push(...deepDiff(ro.headers, rn.headers, "標頭"));
       diffs.push(...deepDiff(bo, bn, "$"));
-      diffs.push(...deepDiff(normalize(effO, ctxO), normalize(effN, ctxN), "Storage/Realtime 呼叫"));
+      const effIgnore = (c.effects?.ignore ?? []).map((u) => u.path);
+      const prepEff = (effs: SideEffect[], ctx: ReturnType<typeof newCtx>) => {
+        const dropped = effs.map((e) => dropIgnored(e, effIgnore));
+        return normalize(c.effects?.unordered ? canonicalSort(dropped, ctx) : dropped, ctx);
+      };
+      diffs.push(...deepDiff(prepEff(effO, ctxO), prepEff(effN, ctxN), "Storage/Realtime 呼叫"));
       const warnings: string[] = [];
       if (chO.join() !== chN.join()) diffs.push({ path: "寫入的表", old: chO, new: chN });
-      const tables = (c.tables ?? [...new Set([...chO, ...chN])]).filter((t) => chO.includes(t) || chN.includes(t));
+      const tables = (c.tables ?? [...new Set([...chO, ...chN])].sort()).filter((t) => chO.includes(t) || chN.includes(t));
+      const ignoreCols = new Map<string, string[]>();
+      for (const { column } of c.ignoreColumns ?? []) {
+        const [t, col] = column.split(".");
+        if (!t || !col) throw new Error(`案例「${c.name}」ignoreColumns 要寫成「表.欄」:${column}`);
+        ignoreCols.set(t, [...(ignoreCols.get(t) ?? []), col]);
+      }
       for (const t of tables) {
         const [dO, dN] = await Promise.all([db.oracle.dump(t), db.cand.dump(t)]);
-        diffs.push(...deepDiff(normalize(dO, ctxO), normalize(dN, ctxN), `資料庫.${t}`));
+        // 與列順序無關的整表比對(compare.ts 規則 6);ignoreColumns 只刪指定欄
+        diffs.push(...compareRowSets(dO, dN, ctxO, ctxN, `資料庫.${t}`, ignoreCols.get(t)));
       }
+      for (const [t] of ignoreCols) if (!chO.includes(t) && !chN.includes(t)) warnings.push(`ignoreColumns 指到沒有變動的表 ${t}(多餘,請拿掉)`);
       if (!c.write && (chO.length || chN.length)) warnings.push(`讀取案例卻改了資料:${[...new Set([...chO, ...chN])].join(", ")}(該標 write: true)`);
       if (c.expectStatus !== undefined && ro.status !== c.expectStatus) warnings.push(`OLD 回 ${ro.status},案例預期 ${c.expectStatus}`);
       if (ro.status >= 500 && rn.status >= 500 && c.expectStatus !== ro.status && !c.knownDiff) warnings.push(`兩邊都 ${ro.status}:案例可能沒打到正常路徑,或是既有 bug`);

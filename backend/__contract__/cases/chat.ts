@@ -6,21 +6,15 @@
  *   L  = 10…03 群組(member2 在 11-18 離開)、D2 = 10…04 第二個 member2 ↔ admin DM
  * 圖片上傳(multipart)runner 送不了 → 沒有案例;那條路徑的 SQL 與文字訊息同一條 INSERT(見 G1 回報)。
  */
-import { defineCases } from "../lib/define.js";
+import { defineCases, PARALLEL_NOTIFICATIONS } from "../lib/define.js";
 
 const C1 = "00000000-0000-4000-8000-000000000001";
 const C2 = "00000000-0000-4000-8000-000000000002";
 const C4 = "00000000-0000-4000-8000-000000000004";
 const L = "10000000-0000-4000-8000-000000000003";
 
-/**
- * 會新增 chat_conversations 列的案例:只比對 chat_participants 的整表差異。
- * 理由:dump_table 依主鍵排序,chat_conversations 的主鍵是 gen_random_uuid() → 新列在兩邊排到不同位置
- * (新 uuid 開頭是 0 的機率 1/16 → 排在固定資料中間),整表比對會隨機失敗。新對話那一列的內容已經由
- * 回應本體(RETURNING *)逐欄比對;「寫入的表」清單(含 chat_conversations)runner 仍照常比對。
- * 失敗路徑(留下空對話)沒有回應本體可比,只靠「寫入的表」清單確認兩邊都留下了一列(見 G1 回報)。
- */
-const NEW_CONV_TABLES = ["chat_participants"];
+// 會新增 chat_conversations 列(主鍵 gen_random_uuid())的案例:整合時 runner 改成與列順序無關的整表比對,
+// 原本縮小成只比 chat_participants 的 8 個案例已恢復完整比對(含失敗路徑留下的空對話那一列)。
 
 /** chat.ts:212 / :466 的成員查詢原本沒有 order(PostgREST 實體順序);改寫後 ORDER BY cp.id(§3.5) */
 const LIST_PARTS_UNORDERED = [{ path: "$[*].participants", reason: "原成員查詢沒有 order,PostgREST 回實體順序,順序未定義" }];
@@ -38,22 +32,22 @@ export default defineCases("chat", [
 
   // ---- 建立 / 取得 DM ----
   { name: "DM 已存在 → _existing", as: "member", method: "POST", path: "/api/chat/conversations", body: { partnerId: 1 }, write: true },
-  { name: "DM 只有共同群組 → 建新 DM", as: "member", method: "POST", path: "/api/chat/conversations", body: { partnerId: "5" }, write: true, tables: NEW_CONV_TABLES },
-  { name: "DM 自己沒有任何對話 → 建新 DM", as: "empty", method: "POST", path: "/api/chat/conversations", body: { partnerId: 1 }, write: true, tables: NEW_CONV_TABLES },
-  { name: "DM 同一對人已有兩個 DM(maybeSingle 多列 → 再建一個,既有行為)", as: "member2", method: "POST", path: "/api/chat/conversations", body: { partnerId: 2 }, write: true, tables: NEW_CONV_TABLES },
+  { name: "DM 只有共同群組 → 建新 DM", as: "member", method: "POST", path: "/api/chat/conversations", body: { partnerId: "5" }, write: true },
+  { name: "DM 自己沒有任何對話 → 建新 DM", as: "empty", method: "POST", path: "/api/chat/conversations", body: { partnerId: 1 }, write: true },
+  { name: "DM 同一對人已有兩個 DM(maybeSingle 多列 → 再建一個,既有行為)", as: "member2", method: "POST", path: "/api/chat/conversations", body: { partnerId: 2 }, write: true },
   { name: "DM 缺 partnerId → 400", as: "member", method: "POST", path: "/api/chat/conversations", body: {}, write: true, expectStatus: 400 },
   { name: "DM 對象是自己 → 400", as: "member", method: "POST", path: "/api/chat/conversations", body: { partnerId: 3 }, write: true, expectStatus: 400 },
-  { name: "DM 對象不存在 → 500(留下空對話,既有行為)", as: "member", method: "POST", path: "/api/chat/conversations", body: { partnerId: 9999 }, write: true, tables: NEW_CONV_TABLES, expectStatus: 500 },
-  { name: "DM partnerId 非數字 → 500(留下空對話,既有行為)", as: "member", method: "POST", path: "/api/chat/conversations", body: { partnerId: "abc" }, write: true, tables: NEW_CONV_TABLES, expectStatus: 500 },
+  { name: "DM 對象不存在 → 500(留下空對話,既有行為)", as: "member", method: "POST", path: "/api/chat/conversations", body: { partnerId: 9999 }, write: true, expectStatus: 500 },
+  { name: "DM partnerId 非數字 → 500(留下空對話,既有行為)", as: "member", method: "POST", path: "/api/chat/conversations", body: { partnerId: "abc" }, write: true, expectStatus: 500 },
   { name: "DM 未登入 → 401", method: "POST", path: "/api/chat/conversations", body: { partnerId: 1 }, write: true, expectStatus: 401 },
 
   // ---- 建群組(白名單)----
-  { name: "建群組(成員去重、自己是 admin)", as: "coach", method: "POST", path: "/api/chat/conversations/group", body: { title: "新群組", memberIds: [3, 5, "5", 1] }, write: true, tables: NEW_CONV_TABLES },
-  { name: "建群組 管理員", as: "admin", method: "POST", path: "/api/chat/conversations/group", body: { title: "小恩的群", memberIds: [4] }, write: true, tables: NEW_CONV_TABLES },
+  { name: "建群組(成員去重、自己是 admin)", as: "coach", method: "POST", path: "/api/chat/conversations/group", body: { title: "新群組", memberIds: [3, 5, "5", 1] }, write: true },
+  { name: "建群組 管理員", as: "admin", method: "POST", path: "/api/chat/conversations/group", body: { title: "小恩的群", memberIds: [4] }, write: true },
   { name: "建群組 會員 → 403", as: "member", method: "POST", path: "/api/chat/conversations/group", body: { title: "x", memberIds: [5] }, write: true, expectStatus: 403 },
   { name: "建群組 缺 title → 400", as: "coach", method: "POST", path: "/api/chat/conversations/group", body: { memberIds: [3] }, write: true, expectStatus: 400 },
   { name: "建群組 memberIds 空 → 400", as: "coach", method: "POST", path: "/api/chat/conversations/group", body: { title: "x", memberIds: [] }, write: true, expectStatus: 400 },
-  { name: "建群組 成員不存在 → 500(留下空對話,既有行為)", as: "coach", method: "POST", path: "/api/chat/conversations/group", body: { title: "x", memberIds: [9999] }, write: true, tables: NEW_CONV_TABLES, expectStatus: 500 },
+  { name: "建群組 成員不存在 → 500(留下空對話,既有行為)", as: "coach", method: "POST", path: "/api/chat/conversations/group", body: { title: "x", memberIds: [9999] }, write: true, expectStatus: 500 },
 
   // ---- 對話詳情(chat.ts:466)----
   { name: "對話詳情(群組,含成員)", as: "member", method: "GET", path: `/api/chat/conversations/${C2}`, unordered: DETAIL_PARTS_UNORDERED },
@@ -76,10 +70,13 @@ export default defineCases("chat", [
 
   // ---- 送訊息(Realtime 廣播 + 通知其他成員)----
   { name: "傳訊息(含 Realtime 廣播)", as: "member", method: "POST", path: `/api/chat/conversations/${C1}/messages`, body: { content: "hi" }, write: true },
-  // 群組選 L(只有一位 active 收件人):收件人 ≥ 2 時 createNotification 以 Promise.all 並行寫入,
-  // 通知列的 id 與 Realtime 呼叫順序在 OLD / NEW 各自是競態(OLD 實測固定 5→3、NEW 3→5),runner 無法無序比對副作用
+  // 群組選 L(只有一位 active 收件人):單一收件人,副作用順序固定 → 嚴格比對
   { name: "傳訊息 群組(標題含群名、長內容截斷)", as: "coach", method: "POST", path: `/api/chat/conversations/${L}/messages`,
     body: { content: `  ${"週六早上八點集合,".repeat(12)}  ` }, write: true },
+  // C2(member、member2 兩位 active 收件人):createNotification 以 Promise.all 並行寫入 → 通知 id 與廣播先後是競態,
+  // 用 PARALLEL_NOTIFICATIONS 只忽略通知 id、副作用不比先後(收件人 / 內容 / 列數照樣比)
+  { name: "傳訊息 群組 多位收件人(並行通知)", as: "coach", method: "POST", path: `/api/chat/conversations/${C2}/messages`,
+    body: { content: "大家好" }, write: true, ...PARALLEL_NOTIFICATIONS },
   { name: "傳訊息 空內容 → 400", as: "member", method: "POST", path: `/api/chat/conversations/${C1}/messages`, body: { content: "   " }, write: true, expectStatus: 400 },
   { name: "傳訊息 已離開 → 403", as: "member2", method: "POST", path: `/api/chat/conversations/${L}/messages`, body: { content: "我回來了" }, write: true, expectStatus: 403 },
   { name: "傳訊息 非成員 → 403", as: "empty", method: "POST", path: `/api/chat/conversations/${C1}/messages`, body: { content: "x" }, write: true, expectStatus: 403 },

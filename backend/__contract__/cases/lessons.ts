@@ -4,7 +4,7 @@ import { defineCases } from "../lib/define.js";
 const LOOM_A = "https://www.loom.com/share/0123456789abcdef0123456789abcdef";
 const LOOM_B = "https://www.loom.com/share/fedcba9876543210fedcba9876543210";
 const KD_VIEW = {
-  id: "KD-G3-01",
+  id: "KD-08",
   reason: "舊程式 `void supabaseAdmin.update()` 沒有 await / then,postgrest-js 的查詢是 lazy 的 → view_count 從未累加;新程式真的 +1",
 };
 
@@ -73,7 +73,7 @@ export default defineCases("lessons", [
   { name: "更新 換成別支影片的 loom_url(唯一索引)→ 500", as: "admin", method: "PUT", path: "/api/lessons/2",
     body: { loom_url: "https://www.loom.com/share/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", thumbnail_url: "https://res.cloudinary.com/q.jpg" }, write: true, expectStatus: 500 },
   { name: "詳情 fixture 3001(view_count 0 → 1)", method: "GET", path: "/api/lessons/3001", write: true,
-    knownDiff: { id: "KD-G3-01", reason: "同上:舊程式的 view_count 累加從未送出" } },
+    knownDiff: { id: "KD-08", reason: "同上:舊程式的 view_count 累加從未送出" } },
   { name: "更新 id 0 → 400", as: "admin", method: "PUT", path: "/api/lessons/0", body: { title: "x" }, write: true, expectStatus: 400 },
 
   // ---- 刪除 ----

@@ -57,6 +57,8 @@ for f in "$DEV_DIR"/fixtures/3*.sql; do [[ -e "$f" ]] || continue; load "$f"; do
 echo "== 授權與快照"
 load "$DEV_DIR/schema/80-grants-and-snapshot.sql"
 psql_db aaron_ref -c "SELECT _dev.take_snapshot()" >/dev/null
+# 統計只在這裡算一次(compose 已關 autovacuum),oracle / cand 由樣板複製 → 兩邊統計與查詢計畫相同
+psql_db aaron_ref -c "ANALYZE" >/dev/null
 
 echo "== 由樣板複製 oracle / cand"
 psql_db postgres -c "CREATE DATABASE oracle TEMPLATE aaron_ref"

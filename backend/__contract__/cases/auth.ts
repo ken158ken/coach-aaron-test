@@ -13,7 +13,8 @@ import { devEnv } from "../lib/devenv.js";
 
 const SECRET = devEnv().APP_JWT_SECRET;
 const PW = "g3-fake-password-1";
-const REGISTER_TABLES = ["user_course_price_visibility"];
+/** 註冊成功:users.password_hash 是 bcrypt(隨機 salt)→ 只忽略這一欄;users 其他欄與其他表照樣整表比對 */
+const REGISTER_IGNORE = [{ column: "users.password_hash", reason: "bcrypt 隨機 salt,兩邊必然不同(登入案例另外驗證雜湊可用)" }];
 
 /** OAuth exchange code(與 generateExchangeCode 同 payload) */
 const xcode = (sub: unknown, opts: jwt.SignOptions = { expiresIn: "10m" }, p = "ox", secret = SECRET) =>
@@ -52,16 +53,15 @@ export default defineCases("auth", [
   { name: "登入 email 格式錯 → 400", method: "POST", path: "/api/auth/login", body: { email: "not-an-email", password: PW }, write: true, expectStatus: 400 },
 
   // ---- 註冊 ----
-  // 成功註冊的 users 列裡 password_hash 是 bcrypt(隨機 salt)→ 兩邊必然不同;整列比對只比 user_course_price_visibility,
-  // users 的其餘欄位由回應本體(RETURNING * 的 user_id / username / email / display_name)與「寫入的表」清單把關。
+  // 成功註冊的 users 列只忽略 password_hash(bcrypt 隨機 salt),其餘欄位、售價可見性整表比對。
   { name: "註冊 成功(建立售價可見性)", method: "POST", path: "/api/auth/register", write: true,
-    body: { username: "g3_new_user", email: "g3.new@example.test", password: "another-fake-pw", displayName: "新朋友", phoneNumber: "0911300999" }, tables: REGISTER_TABLES },
+    body: { username: "g3_new_user", email: "g3.new@example.test", password: "another-fake-pw", displayName: "新朋友", phoneNumber: "0911300999" }, ignoreColumns: REGISTER_IGNORE },
   { name: "註冊 成功 沒給 displayName / 手機", method: "POST", path: "/api/auth/register", write: true,
-    body: { username: "g3_new_user2", email: "g3.new2@example.test", password: "another-fake-pw" }, tables: REGISTER_TABLES },
+    body: { username: "g3_new_user2", email: "g3.new2@example.test", password: "another-fake-pw" }, ignoreColumns: REGISTER_IGNORE },
   { name: "註冊 停用中的白名單 email → 非管理員", method: "POST", path: "/api/auth/register", write: true,
-    body: { username: "g3_wl", email: "former.admin@example.test", password: "another-fake-pw" }, tables: REGISTER_TABLES },
+    body: { username: "g3_wl", email: "former.admin@example.test", password: "another-fake-pw" }, ignoreColumns: REGISTER_IGNORE },
   { name: "註冊 啟用中的白名單 email → isAdmin", method: "POST", path: "/api/auth/register", write: true,
-    body: { username: "g3_future_admin", email: "g3.future.admin@example.test", password: "another-fake-pw" }, tables: REGISTER_TABLES },
+    body: { username: "g3_future_admin", email: "g3.future.admin@example.test", password: "another-fake-pw" }, ignoreColumns: REGISTER_IGNORE },
   { name: "註冊 email 已存在 → 400", method: "POST", path: "/api/auth/register", body: { username: "zzz", email: "g3.login@example.test", password: "x" }, write: true, expectStatus: 400 },
   { name: "註冊 username 已存在 → 400", method: "POST", path: "/api/auth/register", body: { username: "g3_login", email: "g3.other@example.test", password: "x" }, write: true, expectStatus: 400 },
   { name: "註冊 手機重複(UNIQUE)→ 500 註冊失敗", method: "POST", path: "/api/auth/register", body: { username: "g3_dup_phone", email: "g3.dup@example.test", password: "x", phoneNumber: "0911300001" }, write: true, expectStatus: 500 },

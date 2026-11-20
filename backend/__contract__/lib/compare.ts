@@ -7,6 +7,9 @@
  *   3. JWT 字串 → "<JWT>"。理由:iat/exp 依簽發時間。
  *   4. 案例的 unordered 路徑 → 依元素的 JSON 字串排序後再比。
  *   5. 案例的 ignore 路徑 → 刪除。
+ *   6. 資料庫表的整表比對**與列順序無關**(compareRowSets):dump 的列序依主鍵,主鍵是隨機 uuid 的表新增列的位置不固定;
+ *      先依「正規化後的內容」把兩邊的列排序(canonicalSort)再逐列嚴格比對——列的內容、列數、uuid 對應關係照樣全比。
+ *      案例的 ignoreColumns(表.欄)→ 該欄在兩邊都刪除後再比(只用在真的隨機 / 依時間的欄,要寫理由)。
  *   其餘一律嚴格:值、型別、**物件鍵順序**都要相同(Express res.json 輸出的位元組就由鍵順序決定)。
  */
 const ISO_TS = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?$/;
@@ -142,4 +145,59 @@ export function deepDiff(a: unknown, b: unknown, path = "$", out: Diff[] = [], l
   if (!Object.is(a, b) && JSON.stringify(a) !== JSON.stringify(b)) out.push({ path, old: a, new: b });
   else if (typeof a !== typeof b) out.push({ path, old: a, new: b, note: "型別不同" });
   return out;
+}
+
+
+/**
+ * 排序用的鍵:正規化後的 JSON,但「這次才產生、還沒編號的 uuid」→ "<UUID>"、「執行當下產生的時間」→ "<NOW>"
+ * (兩者兩邊必然不同 / 差幾毫秒,不能拿來決定順序)。已經編號的 uuid(在本體裡出現過)用編號,固定資料的 uuid 用原值。
+ * 不改動 ctx(排序後才正式 normalize 編號)。
+ */
+export function canonicalKey(v: unknown, ctx: NormalizeCtx): string {
+  const conv = (x: unknown): unknown => {
+    if (Array.isArray(x)) return x.map(conv);
+    if (x && typeof x === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, y] of Object.entries(x)) out[k] = conv(y);
+      return out;
+    }
+    if (typeof x !== "string") return x;
+    if (JWT.test(x)) return "<JWT>";
+    const t = parseTs(x);
+    if (t !== null && t >= FRESH_SINCE) return "<NOW>";
+    return x.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, (m) => {
+      const k = m.toLowerCase();
+      if (ctx.knownUuids.has(k)) return m;
+      return ctx.uuidMap.get(k) ?? "<UUID>";
+    });
+  };
+  return JSON.stringify(conv(v));
+}
+
+/** 依 canonicalKey 穩定排序(鍵相同的列保持原相對順序) */
+export function canonicalSort<T>(rows: T[], ctx: NormalizeCtx): T[] {
+  const keyed = rows.map((r, i) => ({ r, i, k: canonicalKey(r, ctx) }));
+  keyed.sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : a.i - b.i));
+  return keyed.map((x) => x.r);
+}
+
+/** 刪除每列的指定欄(ignoreColumns) */
+export function dropColumns(rows: unknown[], cols: string[]): unknown[] {
+  if (!cols.length) return rows;
+  return rows.map((r) => {
+    if (!r || typeof r !== "object" || Array.isArray(r)) return r;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(r)) if (!cols.includes(k)) out[k] = v;
+    return out;
+  });
+}
+
+/**
+ * 整表比對(與列順序無關):刪 ignore 欄 → 兩邊各自依 canonicalKey 排序 → 依序 normalize(uuid 編號)→ 嚴格 deepDiff。
+ * 不放鬆:列數、每列每欄的值 / 型別 / 鍵順序、新 uuid 在各表之間的對應,照樣逐一比;只有「列在 dump 裡的位置」不算差異。
+ */
+export function compareRowSets(oldRows: unknown[], newRows: unknown[], ctxO: NormalizeCtx, ctxN: NormalizeCtx, path: string, ignoreCols: string[] = []): Diff[] {
+  const o = canonicalSort(dropColumns(oldRows, ignoreCols), ctxO);
+  const n = canonicalSort(dropColumns(newRows, ignoreCols), ctxN);
+  return deepDiff(normalize(o, ctxO), normalize(n, ctxN), path);
 }

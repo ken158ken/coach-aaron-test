@@ -19,7 +19,7 @@ import { devEnv, REPO_DIR } from "../lib/devenv.js";
 import { Gateway } from "../lib/gateway.js";
 import { ensureBaseline, BASELINE_DIR } from "../lib/apps.js";
 import { sides } from "../lib/dbstate.js";
-import { newCtx, normalize, deepDiff, setFreshSince, type Diff } from "../lib/compare.js";
+import { newCtx, normalize, deepDiff, setFreshSince, compareRowSets, type Diff } from "../lib/compare.js";
 
 const env = devEnv();
 const PORT_BASE = Number(env.CONTRACT_PORT_BASE || 55432);
@@ -172,7 +172,7 @@ async function main() {
       if (chO.join() !== chN.join()) diffs.push({ path: "寫入的表", old: chO, new: chN });
       for (const t of new Set([...chO, ...chN])) {
         const [dO, dN] = await Promise.all([db.oracle.dump(t), db.cand.dump(t)]);
-        diffs.push(...deepDiff(normalize(dO, ctxO), normalize(dN, ctxN), `資料庫.${t}`));
+        diffs.push(...compareRowSets(dO, dN, ctxO, ctxN, `資料庫.${t}`)); // 與列順序無關(同 runner)
       }
       const tag = chO.length ? `  寫入:${chO.join(", ")}` : "";
       if (diffs.length) {

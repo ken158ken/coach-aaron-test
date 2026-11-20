@@ -16,12 +16,10 @@ export default defineCases("notes", [
   { name: "筆記本列表 未登入 → 401", method: "GET", path: "/api/notes/notebooks", expectStatus: 401 },
 
   // ── POST /notebooks ──
-  // notebooks.sort_order 由伺服器以 Date.now() 填入 → 兩邊差幾毫秒;runner 不能對資料庫欄位 ignore,
-  // 所以這案只比 note_pages / notifications(「寫入的表」仍含 notebooks、照樣嚴格比對)。
-  // 不限表跑過一次:唯一差異就是 notebooks[新列].sort_order(OLD=…612 / NEW=…609),root_page_id 回填等其他欄全同。
+  // notebooks.sort_order 由伺服器以 Date.now() 填入 → 兩邊差幾毫秒:只忽略這一欄,notebooks 其他欄(root_page_id 回填等)照樣比。
   { name: "建筆記本(+ root 頁 + 通知)", as: "coach", method: "POST", path: "/api/notes/notebooks",
     body: { clientUserId: 4, courseId: 1, title: " Bob 的筆記 " }, write: true, expectStatus: 201,
-    tables: ["note_pages", "notifications"] },
+    ignoreColumns: [{ column: "notebooks.sort_order", reason: "伺服器以 Date.now() 填入(毫秒),兩邊各自執行必然不同" }] },
   { name: "建筆記本 同客戶同課程 → 409", as: "admin", method: "POST", path: "/api/notes/notebooks",
     body: { clientUserId: 3, courseId: 1, title: "重複" }, write: true, expectStatus: 409 },
   { name: "建筆記本 客戶不存在 → 400", as: "coach", method: "POST", path: "/api/notes/notebooks",

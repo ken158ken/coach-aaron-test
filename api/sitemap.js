@@ -69,13 +69,14 @@ function loadDb() {
  * 跑一條唯讀 SQL
  *
  * @param {string} label - log 用的名稱(表名)
- * @param {string} sql   - 字面 SQL(無參數)
+ * @param {(db: any) => Promise<Array<Record<string, unknown>>>} run - `(db) => db.many(\`字面 SQL\`)`
+ *   (SQL 寫在呼叫處的 db.many 裡,scripts/check-db-calls.mjs 才看得到、才擋得到拼接)
  * @returns {Promise<Array<Record<string, unknown>>>} 查詢結果；失敗時回傳空陣列(同舊行為)
  */
-async function selectRows(label, sql) {
+async function selectRows(label, run) {
   try {
     const { db } = await loadDb();
-    return await db.many(sql);
+    return await run(db);
   } catch (err) {
     console.error(`sitemap: query failed for ${label}:`, err.message);
     return [];
@@ -208,29 +209,25 @@ module.exports = async function handler(req, res) {
     // 原本沒有 order(PostgREST 回實體順序)→ 這裡也不加,輸出順序與舊版相同。
     // 原本 PostgREST 最多回 1000 列;這四張表不在「會一直長」的清單 → 不截(KD-06)。
     const [articles, courses, lessons, landingPages] = await Promise.all([
-      selectRows(
-        "articles",
-        `SELECT article_id, article_slug, article_category, updated_at, published_at
+      selectRows("articles", (db) =>
+        db.many(`SELECT article_id, article_slug, article_category, updated_at, published_at
            FROM articles
-          WHERE status = 'published' AND deleted_at IS NULL`,
+          WHERE status = 'published' AND deleted_at IS NULL`),
       ),
-      selectRows(
-        "courses",
-        `SELECT course_id, updated_at, created_at
+      selectRows("courses", (db) =>
+        db.many(`SELECT course_id, updated_at, created_at
            FROM courses
-          WHERE status = 'published' AND deleted_at IS NULL`,
+          WHERE status = 'published' AND deleted_at IS NULL`),
       ),
-      selectRows(
-        "lesson_videos",
-        `SELECT id, updated_at, created_at
+      selectRows("lesson_videos", (db) =>
+        db.many(`SELECT id, updated_at, created_at
            FROM lesson_videos
-          WHERE is_published = true AND deleted_at IS NULL`,
+          WHERE is_published = true AND deleted_at IS NULL`),
       ),
-      selectRows(
-        "lp_projects",
-        `SELECT custom_slug, updated_at, published_at
+      selectRows("lp_projects", (db) =>
+        db.many(`SELECT custom_slug, updated_at, published_at
            FROM lp_projects
-          WHERE status = 'published' AND custom_slug IS NOT NULL`,
+          WHERE status = 'published' AND custom_slug IS NOT NULL`),
       ),
     ]);
 

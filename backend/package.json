@@ -11,7 +11,9 @@
     "test": "echo \"Error: no test specified\" && exit 1",
     "test:db": "node --import tsx --test db/__tests__/*.test.ts",
     "contract": "node --import tsx __contract__/run.ts",
-    "check:db": "node ../scripts/check-db-calls.mjs"
+    "test:contract-lib": "node --import tsx --test __contract__/lib/__tests__/*.test.ts",
+    "check:db": "node ../scripts/check-db-calls.mjs",
+    "verify": "bash ../dev/scripts/verify-all.sh"
   },
   "keywords": [],
   "author": "",

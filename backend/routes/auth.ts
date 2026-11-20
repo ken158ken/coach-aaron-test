@@ -6,7 +6,7 @@
 import express, { Request, Response, Router } from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
-import { db, patchSet } from "../db/index.js";
+import { db, patchSet, badInputAsNull } from "../db/index.js";
 import { authenticateToken } from "../middleware/auth.js";
 import { authLimiter, oauthLimiter } from "../middleware/rateLimiter.js";
 import { logger } from "../utils/logger.js";
@@ -35,14 +35,8 @@ async function isActiveAdminEmail(email: unknown): Promise<boolean> {
 /** PUT /profile 可更新的欄位 */
 const PROFILE_PATCH_COLS = ["display_name", "avatar_url", "phone_number"] as const;
 
-/** 舊程式 `.single()` + `if (error || !data)`:0 列、多列、查詢錯誤一律當作「查不到」→ 回應碼與訊息不變 */
-async function maybeOneOrNull<T>(p: Promise<T | null>): Promise<T | null> {
-  try {
-    return await p;
-  } catch {
-    return null;
-  }
-}
+// 舊程式 `.single()` + `if (error || !data)` → 規範 §3.2 的 badInputAsNull(db.maybeOne(…)):0 列 / 壞輸入 = 查不到;
+// 這裡的查詢都以 UNIQUE 欄位(user_id / email / username)為條件,不會多列。資料庫連線 / 逾時錯誤 → 500(§4.3,整合時統一)。
 
 /**
  * OAuth Code Exchange - 交換最小 JWT 為完整 auth token
@@ -71,7 +65,7 @@ router.post(
       }
 
       // 從資料庫查詢完整使用者資料
-      const user = await maybeOneOrNull(
+      const user = await badInputAsNull(
         db.maybeOne<Record<string, any>>(
           `SELECT * FROM users WHERE user_id = $1 AND is_active = true AND deleted_at IS NULL`,
           [userId],
@@ -205,7 +199,7 @@ router.delete(
 
       // 檢查使用者是否有密碼（避免解綁後無法登入）
       // 舊程式兩條都不看 error:查不到 / 失敗 = 沒密碼 / 沒有其他社群帳號(→ 拒絕解綁,偏安全)
-      const user = await maybeOneOrNull(
+      const user = await badInputAsNull(
         db.maybeOne<{ password_hash: string | null }>(`SELECT password_hash FROM users WHERE user_id = $1`, [userId ?? null]),
       );
 
@@ -264,7 +258,7 @@ router.post(
 
       // 檢查 email 是否已存在
       // 舊程式 `.single()` 不看 error:查不到 / 失敗都繼續(唯一性最後仍由 UNIQUE 約束把關)
-      const existingUser = await maybeOneOrNull(db.maybeOne(`SELECT email FROM users WHERE email = $1`, [email]));
+      const existingUser = await badInputAsNull(db.maybeOne(`SELECT email FROM users WHERE email = $1`, [email]));
 
       if (existingUser) {
         res.status(400).json({ error: "此 Email 已被註冊" });
@@ -272,7 +266,7 @@ router.post(
       }
 
       // 檢查 username 是否已存在
-      const existingUsername = await maybeOneOrNull(
+      const existingUsername = await badInputAsNull(
         db.maybeOne(`SELECT username FROM users WHERE username = $1`, [username]),
       );
 
@@ -392,7 +386,7 @@ router.post(
       }
 
       // 查詢使用者
-      const user = await maybeOneOrNull(
+      const user = await badInputAsNull(
         db.maybeOne<Record<string, any>>(
           `SELECT * FROM users WHERE email = $1 AND is_active = true AND deleted_at IS NULL`,
           [email],
@@ -417,7 +411,7 @@ router.post(
       // 舊程式不看 error:更新失敗不影響登入
       await db
         .query(`UPDATE users SET last_login_at = $2 WHERE user_id = $1`, [user.user_id, new Date().toISOString()])
-        .catch(() => undefined);
+        .catch((e) => logger.warn("更新 last_login_at 失敗(略過,同舊行為)", { userId: user.user_id, error: e instanceof Error ? e.message : String(e) }));
 
       // 檢查是否為管理員
       const adminCheck = await isActiveAdminEmail(email);
@@ -499,7 +493,7 @@ router.get(
   authenticateToken,
   async (req: Request, res: Response): Promise<void> => {
     try {
-      const user = await maybeOneOrNull(
+      const user = await badInputAsNull(
         db.maybeOne<Record<string, any>>(
           `SELECT user_id, username, email, display_name, avatar_url, avatar_base64, phone_number, created_at
              FROM users WHERE user_id = $1`,

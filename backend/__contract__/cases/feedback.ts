@@ -7,7 +7,7 @@
  * 限制:runner 只送 JSON 本體,multipart 附圖(attachImages → feedback_images INSERT + Storage upload)打不到,
  * 該段只靠程式審查(見回報)。
  */
-import { defineCases } from "../lib/define.js";
+import { defineCases, PARALLEL_NOTIFICATIONS } from "../lib/define.js";
 
 const T1 = "10000000-0000-4000-8000-000000000001"; // 教練開的串,3 則訊息,第 1 則有圖
 const T2 = "10000000-0000-4000-8000-000000000002"; // resolved,1 則訊息(有圖、original_name 空)
@@ -19,13 +19,9 @@ const I1 = "12000000-0000-4000-8000-000000000001";
 const I2 = "12000000-0000-4000-8000-000000000002";
 const NOPE = "19999999-0000-4000-8000-000000000000";
 
-/**
- * runner 限制(已回報地基組):_dev.dump_table 依主鍵排序,feedback_threads / feedback_messages 的主鍵是
- * gen_random_uuid() → 新列在兩邊的位置隨機,整表比對約 1/4 機率誤判。新增 uuid 列的案例先只比「序號主鍵」的表
- * (notifications;「寫入的表」清單照樣嚴格比對),uuid 表的整列內容另以「排序後比對」的暫時 runner 驗過全同(見回報)。
- */
-const TABLES_NEW_THREAD = ["notifications"];
-const TABLES_NEW_MESSAGE = ["feedback_threads", "notifications"];
+// 新增 uuid 主鍵列(feedback_threads / feedback_messages)的 5 個案例:整合時 runner 改成與列順序無關的整表比對,
+// 原本縮小 tables 的寫法已恢復完整比對。通知對象(所有啟用中的白名單管理員)可能 ≥ 2 人 → Promise.all 並行通知,
+// 用 PARALLEL_NOTIFICATIONS(只忽略通知 id 與廣播先後)。
 
 export default defineCases("feedback", [
   // ── GET /admin ──
@@ -49,11 +45,11 @@ export default defineCases("feedback", [
 
   // ── POST /admin ──
   { name: "建串 教練(以開發者身分)", as: "coach", method: "POST", path: "/api/feedback/admin",
-    body: { title: " 新問題 ", content: "內容", authorRole: "developer" }, write: true, expectStatus: 201, tables: TABLES_NEW_THREAD },
+    body: { title: " 新問題 ", content: "內容", authorRole: "developer" }, write: true, expectStatus: 201, ...PARALLEL_NOTIFICATIONS },
   { name: "建串 admin 未帶身分(DEVELOPER_EMAIL → developer)", as: "admin", method: "POST", path: "/api/feedback/admin",
-    body: { title: "開發者提問", content: "請看" }, write: true, expectStatus: 201, tables: TABLES_NEW_THREAD },
+    body: { title: "開發者提問", content: "請看" }, write: true, expectStatus: 201, ...PARALLEL_NOTIFICATIONS },
   { name: "建串 教練 author_role=coach", as: "coach", method: "POST", path: "/api/feedback/admin",
-    body: { title: "教練提問", content: "x", author_role: "COACH" }, write: true, expectStatus: 201, tables: TABLES_NEW_THREAD },
+    body: { title: "教練提問", content: "x", author_role: "COACH" }, write: true, expectStatus: 201, ...PARALLEL_NOTIFICATIONS },
   { name: "建串 缺標題 → 400", as: "coach", method: "POST", path: "/api/feedback/admin", body: { content: "x" }, write: true, expectStatus: 400 },
   { name: "建串 沒內容沒圖 → 400", as: "coach", method: "POST", path: "/api/feedback/admin", body: { title: "t" }, write: true, expectStatus: 400 },
   { name: "建串 標題過長 → 400", as: "coach", method: "POST", path: "/api/feedback/admin",
@@ -70,9 +66,9 @@ export default defineCases("feedback", [
 
   // ── POST /admin/:id/messages ──
   { name: "回覆 教練(→ waiting_developer)", as: "coach", method: "POST", path: `/api/feedback/admin/${T3}/messages`,
-    body: { content: " 回覆內容 ", authorRole: "coach" }, write: true, expectStatus: 201, tables: TABLES_NEW_MESSAGE },
+    body: { content: " 回覆內容 ", authorRole: "coach" }, write: true, expectStatus: 201, ...PARALLEL_NOTIFICATIONS },
   { name: "回覆 admin(→ waiting_coach)", as: "admin", method: "POST", path: `/api/feedback/admin/${T1}/messages`,
-    body: { content: "收到" }, write: true, expectStatus: 201, tables: TABLES_NEW_MESSAGE },
+    body: { content: "收到" }, write: true, expectStatus: 201, ...PARALLEL_NOTIFICATIONS },
   { name: "回覆 不存在 → 404", as: "coach", method: "POST", path: `/api/feedback/admin/${NOPE}/messages`,
     body: { content: "x" }, write: true, expectStatus: 404 },
   { name: "回覆 id 非 uuid → 404", as: "coach", method: "POST", path: "/api/feedback/admin/abc/messages",

@@ -8,6 +8,10 @@
  *   2. SQL 安全檢查:呼叫 db.query / db.one / db.maybeOne / db.many / db.count / t.query …
  *      時,第一個參數(SQL)不得是「含 ${…} 插值的樣板字串」或「字串 + 變數相加」,
  *      除非插值的是「白名單工具」的回傳值(sqlIdent / inList / orderBy 等,見 backend/db/helpers.ts)。
+ *      第一個參數不論是什麼形式(樣板、相加、變數、三元運算子 `c ? A : B`、`OBJ[key]` 查表、函式呼叫、屬性存取)
+ *      都要能證明只由字面 / 全大寫常數 / 白名單工具組成;證明不了 → 列為問題。
+ *      掃描範圍:backend/**(db/ 與 __contract__/ 以外)+ api/*.js(CommonJS,G2 改寫後也經 db 模組)。
+ *      查詢物件:db / t / tx / client / trx,以及任何 `X.tx(async (名稱) => …)` 的交易參數名稱。
  *
  * 用法:
  *   node scripts/check-db-calls.mjs                 # 進度表 + 安全檢查
@@ -59,9 +63,19 @@ function exprText(node, sf) {
 
 /** 檔內「名稱 → 宣告的初始值」;用來判斷 ${set.sql} 的 set 是不是 patchSet(...) 的結果 */
 let DECLS = new Map();
+/** 交易 callback 的參數名(db.tx(async (q) => …) 的 q),也當成查詢物件 */
+let TX_PARAMS = new Set();
+const DB_RECEIVER = /^(db|t|tx|client|trx)$/;
 function collectDecls(sf) {
   DECLS = new Map();
+  TX_PARAMS = new Set();
   const visit = (n) => {
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "tx") {
+      const fn = n.arguments[0];
+      if (fn && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) && fn.parameters[0] && ts.isIdentifier(fn.parameters[0].name)) {
+        TX_PARAMS.add(fn.parameters[0].name.text);
+      }
+    }
     if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
       const list = DECLS.get(n.name.text) ?? [];
       // 只有 const 才算(let / var 之後可能被改成拼接字串)
@@ -75,11 +89,11 @@ function collectDecls(sf) {
 }
 /** 這個識別字在檔內的每個宣告,初始值都是安全片段(或白名單工具呼叫)? */
 function identBoundToSafe(name, seen = new Set()) {
-  if (seen.has(name)) return false;
-  seen.add(name);
+  if (seen.has(name)) return false; // 循環參照(只在同一條展開路徑上算;兄弟分支各自一份)
   const inits = DECLS.get(name);
   if (!inits || !inits.length) return false;
-  return inits.every((i) => i && isSafeFragment(i, seen));
+  const path = new Set(seen).add(name);
+  return inits.every((i) => i && isSafeFragment(i, path));
 }
 
 /** 判斷樣板插值 / 相加的一個運算元是否「安全」 */
@@ -88,12 +102,29 @@ function isSafeFragment(node, seen = new Set()) {
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return true;
   if (ts.isNumericLiteral(node)) return true;
   if (ts.isParenthesizedExpression(node)) return isSafeFragment(node.expression, seen);
-  if (ts.isIdentifier(node)) return CONST_NAME.test(node.text) || identBoundToSafe(node.text, seen);
-  if (ts.isNonNullExpression(node)) return isSafeFragment(node.expression, seen);
+  if (ts.isIdentifier(node)) {
+    // 全大寫常數:檔內有宣告 → 每個宣告都要是 const 且初始值安全(防 `let WHERE = req…` 或 `const X = \`…${req.x}\``);
+    // 檔內沒宣告(import 進來的常數)→ 依命名規範接受
+    if (CONST_NAME.test(node.text)) return DECLS.has(node.text) ? identBoundToSafe(node.text, seen) : true;
+    return identBoundToSafe(node.text, seen);
+  }
+  if (ts.isNonNullExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression?.(node) || ts.isSatisfiesExpression?.(node)) {
+    return isSafeFragment(node.expression, seen);
+  }
+  if (ts.isObjectLiteralExpression(node)) {
+    // 常數物件(查表用):每個屬性值都要安全
+    return node.properties.every((p) => ts.isPropertyAssignment(p) && isSafeFragment(p.initializer, seen));
+  }
+  if (ts.isArrayLiteralExpression(node)) return node.elements.every((e) => isSafeFragment(e, seen));
   if (ts.isPropertyAccessExpression(node)) {
-    // COLS.USER(物件常數),或 set.sql(set = patchSet(...))
-    if (CONST_NAME.test(node.name.text) || (ts.isIdentifier(node.expression) && CONST_NAME.test(node.expression.text))) return true;
-    return node.name.text === "sql" && ts.isIdentifier(node.expression) && identBoundToSafe(node.expression.text, seen);
+    // set.sql(set = patchSet(...))
+    if (node.name.text === "sql" && ts.isIdentifier(node.expression) && identBoundToSafe(node.expression.text, seen)) return true;
+    // COLS.USER / Q.list:物件本身要是安全常數(全大寫且未在檔內被不安全地宣告,或檔內 const 物件常數)
+    return isSafeFragment(node.expression, seen) && !ts.isCallExpression(node.expression);
+  }
+  if (ts.isElementAccessExpression(node)) {
+    // OBJ[key] 查表:鍵可以是任何值(查不到 → undefined → db 擋下),但物件必須是安全常數
+    return isSafeFragment(node.expression, seen);
   }
   if (ts.isCallExpression(node)) {
     const callee = node.expression;
@@ -140,7 +171,7 @@ function chainInfo(fromCall, sf) {
 
 function scanFile(path, srcOverride) {
   const src = srcOverride ?? readFileSync(path, "utf8");
-  const sf = ts.createSourceFile(path, src, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
+  const sf = ts.createSourceFile(path, src, ts.ScriptTarget.ES2022, true, /\.c?js$/.test(path) ? ts.ScriptKind.JS : ts.ScriptKind.TS);
   const r = {
     file: relative(ROOT, path),
     chains: [],
@@ -179,21 +210,27 @@ function scanFile(path, srcOverride) {
         r.storage.push({ line: line(node), op });
       }
       // db 呼叫的 SQL 安全檢查
-      if (DB_METHODS.has(name) && ts.isIdentifier(obj) && /^(db|t|tx|client|trx)$/.test(obj.text)) {
+      if (DB_METHODS.has(name) && ts.isIdentifier(obj) && (DB_RECEIVER.test(obj.text) || TX_PARAMS.has(obj.text))) {
         r.dbCalls++;
         const sqlArg = node.arguments[0];
-        if (sqlArg) {
-          let bad = null;
+        if (!sqlArg) {
+          r.unsafeSql.push({ line: line(node), detail: "沒有 SQL 參數" });
+        } else if (!ts.isStringLiteral(sqlArg) && !ts.isNoSubstitutionTemplateLiteral(sqlArg) && !isSafeFragment(sqlArg)) {
+          let bad;
           if (ts.isTemplateExpression(sqlArg)) {
-            const badSpans = sqlArg.templateSpans.filter((s) => !isSafeFragment(s.expression));
-            if (badSpans.length) bad = badSpans.map((s) => "${" + exprText(s.expression, sf) + "}").join(", ");
-          } else if (ts.isBinaryExpression(sqlArg) && !isSafeFragment(sqlArg)) {
+            bad = sqlArg.templateSpans.filter((s) => !isSafeFragment(s.expression)).map((s) => "${" + exprText(s.expression, sf) + "}").join(", ");
+          } else if (ts.isBinaryExpression(sqlArg)) {
             bad = "字串相加:" + exprText(sqlArg, sf).slice(0, 80);
-          } else if (ts.isIdentifier(sqlArg) && !isSafeFragment(sqlArg)) {
-            // 傳變數:只允許全大寫具名常數;小寫變數要人工確認 → 列為警告型問題
+          } else if (ts.isIdentifier(sqlArg)) {
             bad = `SQL 參數是變數 ${sqlArg.text}(請改用全大寫具名常數,或直接寫字面 SQL)`;
+          } else if (ts.isConditionalExpression(sqlArg)) {
+            bad = "三元運算子的分支不是字面 / 常數:" + exprText(sqlArg, sf).slice(0, 80);
+          } else if (ts.isElementAccessExpression(sqlArg)) {
+            bad = "查表的物件不是安全常數:" + exprText(sqlArg, sf).slice(0, 80);
+          } else {
+            bad = "無法證明安全的 SQL 參數:" + exprText(sqlArg, sf).slice(0, 80);
           }
-          if (bad) r.unsafeSql.push({ line: line(node), detail: bad });
+          r.unsafeSql.push({ line: line(node), detail: bad });
         }
       }
     }
@@ -234,6 +271,27 @@ if (args.includes("--self-test")) {
     [1, "const where = 'x = ' + req.query.x; await db.many(`SELECT * FROM t WHERE ${where}`);"],
     [1, "let sql = 'SELECT 1'; await t.query(sql);"],
     [1, "const set = { sql: req.body.x }; await db.one(`UPDATE t SET ${set.sql}`);"],
+    // 三元運算子 / 查表 / 函式呼叫 / 屬性存取(整合時補強)
+    [0, "const A = 'SELECT 1'; const B = 'SELECT 2'; await db.many(ok ? A : B);"],
+    [0, "const C = 'x'; await db.many(ok ? `SELECT ${C} FROM a` : `SELECT ${C} FROM b`);"],
+    [0, "await db.many(ok ? `SELECT 1` : 'SELECT 2');"],
+    [1, "await db.many(ok ? `SELECT 1` : sql);"],
+    [1, "await db.many(ok ? `SELECT ${x}` : 'SELECT 2');"],
+    [0, "const SQLS = { a: 'SELECT 1', b: `SELECT 2` }; await db.many(SQLS[req.query.k]);"],
+    [1, "const sqls = { a: 'SELECT 1', b: req.body.sql }; await db.many(sqls[k]);"],
+    [1, "const SQLS = { a: 'SELECT 1', b: req.body.sql }; await db.many(SQLS[k]);"],
+    [1, "await db.many(req.body[k]);"],
+    [1, "await db.many(`SELECT * FROM t ORDER BY ${MAP[req.query.s]}`.replace('x', y));"],
+    [0, "const MAP = { a: 'x ASC', b: 'y DESC' } as const; await db.many(`SELECT * FROM t ORDER BY ${MAP[k]}`);"],
+    [1, "await db.many(`SELECT * FROM t ORDER BY ${req.query.MAP}`);"],
+    [1, "await db.many(`SELECT * FROM t WHERE ${req.body.WHERE}`);"],
+    [1, "await db.many(buildSql(req));"],
+    [1, "await db.many(q.sql);"],
+    [1, "let WHERE = 'a = 1'; WHERE += req.q; await db.many(`SELECT * FROM t WHERE ${WHERE}`);"],
+    [1, "const WHERE = `a = ${req.q}`; await db.many(`SELECT * FROM t WHERE ${WHERE}`);"],
+    [0, "await db.tx(async (q) => { await q.query(`DELETE FROM t WHERE id = $1`, [id]); });"],
+    [1, "await db.tx(async (q) => { await q.query(`DELETE FROM t WHERE id = ${id}`); });"],
+    [1, "await db.one();"],
   ];
   let bad = 0;
   for (const [want, code] of samples) {
@@ -244,7 +302,9 @@ if (args.includes("--self-test")) {
   process.exit(bad ? 1 : 0);
 }
 
-const files = walk(join(ROOT, "backend")).filter((p) => !p.includes(`${join("backend", "db")}/`) && !p.includes("/__contract__/"));
+const apiDir = join(ROOT, "api");
+const apiJs = existsSync(apiDir) ? readdirSync(apiDir).filter((n) => n.endsWith(".js")).map((n) => join(apiDir, n)) : [];
+const files = [...walk(join(ROOT, "backend")).filter((p) => !p.includes(`${join("backend", "db")}/`) && !p.includes("/__contract__/")), ...apiJs];
 const results = files.map((f) => scanFile(f));
 
 if (chainsFile) {
