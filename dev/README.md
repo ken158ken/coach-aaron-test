@@ -32,6 +32,8 @@ cd backend && npm run verify -- --fresh --repeat 5   # 全套驗收:重建 → t
 
 全套 runner 打不到的兩支另有比對工具(`npm run verify` 會一起跑):`__contract__/tools/api-js-compare.ts`(api/*.js)、`__contract__/tools/oauth-compare.ts`(utils/oauth.ts 直接呼叫)。
 
+真資料唯讀對照(W9):`bash migration/realdata-contract.sh up|run|down`——沿用這裡的 compose,但設定檔由 `DEV_ENV_FILE` 指到 `~/aaron-coach-migration/drill/contract-real.env`(專案名 `DEV_PROJECT=aaron-mig-real`、埠 56232 起),runner 報表由 `CONTRACT_OUT_DIR` 指到 `~/aaron-coach-migration/reports/`(含真實資料,不留在 repo);runner 旗標 `--real --readonly --redact`(`backend/__contract__/run.ts` 開頭)。
+
 平行改寫:每個 worktree 用不同的 `DEV_SLOT`(0–4;四組改寫已於 2026-11-21 合併,slot 1–4 已 `down.sh` 清除,目前只用 slot 0),第一次 `DEV_SLOT=N bash dev/scripts/up.sh` 寫進該 worktree 的 `dev/.env`,compose 專案名(`aaron-pg-devN`)與所有埠(+N×100)自動錯開。
 
 ## 組成
@@ -47,7 +49,7 @@ PostgREST 版本:Supabase 雲端 2025-12 起推送 v14(changelog「Data API upgr
 
 ## schema 從哪來
 
-`schema/01-cloud-public-schema-20261121.sql` = **雲端真實 public 結構**(主 session 2026-11-21 以 `pg_dump --schema-only --no-owner --no-privileges` 匯出;只有結構、沒有資料;51 張表 + 1 個 view = information_schema 看到的 52 個)。由 `scripts/extract-cloud-schema.sh` 從完整 dump 擷取 public 部分(auth / storage / realtime 等 Supabase 內部 schema 不收進 git)。
+`schema/01-cloud-public-schema-20261121.sql` = **雲端真實 public 結構**(主 session 2026-11-21 以 `pg_dump --schema-only --no-owner --no-privileges` 匯出;只有結構、沒有資料;51 張表 + 1 個 view = information_schema 看到的 52 個;**含雲端的 47 條 COMMENT**——W9 起保留,讓 cand 與切換日 `migration/import.sh` 建出來的結構逐行相同,`migration/schema-diff.sh` 驗證,見 `docs/資料搬移.md` §4)。由 `scripts/extract-cloud-schema.sh` 從完整 dump 擷取 public 部分(auth / storage / realtime 等 Supabase 內部 schema 不收進 git)。
 
 載入順序(`scripts/build-db.sh`):`00-supabase-stubs.sql`(角色 anon/authenticated/service_role/authenticator、`auth.uid()/email()/jwt()`、`auth.users(id)`、storage 表)→ `01-cloud-public-schema-*.sql` → 假資料(`fixtures/10-*.sql`、`database/seed.sql`、`database/test_data_rich.sql`、`fixtures/2*.sql`、各組的 `fixtures/3*.sql`)→ `80-grants-and-snapshot.sql`(授權、`_dev.reset()` / `fingerprint()` / `dump_table()`)→ 複製成 oracle / cand → cand 再跑 `90-cand-strip-supabase.sql`。
 

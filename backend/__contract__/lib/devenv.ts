@@ -14,8 +14,9 @@ export const DEV_DIR = join(REPO_DIR, "dev");
 let loaded: Record<string, string> | null = null;
 export function devEnv(): Record<string, string> {
   if (loaded) return loaded;
-  const f = join(DEV_DIR, ".env");
-  if (!existsSync(f)) throw new Error("找不到 dev/.env —— 先跑 bash dev/scripts/up.sh");
+  // DEV_ENV_FILE:真資料唯讀對照(migration/realdata-contract.sh)用另一份設定檔(放 ~/aaron-coach-migration/,不在 repo)
+  const f = process.env.DEV_ENV_FILE || join(DEV_DIR, ".env");
+  if (!existsSync(f)) throw new Error(`找不到 ${f} —— 先跑 bash dev/scripts/up.sh`);
   const env: Record<string, string> = {};
   for (const line of readFileSync(f, "utf8").split("\n")) {
     const m = /^([A-Z0-9_]+)=(.*)$/.exec(line.trim());

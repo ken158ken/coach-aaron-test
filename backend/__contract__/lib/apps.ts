@@ -10,7 +10,8 @@ import { join } from "node:path";
 import { REPO_DIR, DEV_DIR, devEnv } from "./devenv.js";
 
 export const BASELINE_DIR = join(DEV_DIR, ".baseline");
-export const OUT_DIR = join(DEV_DIR, "out");
+/** 報表 / 後端 log 的目錄;真資料對照時由 CONTRACT_OUT_DIR 指到 ~/aaron-coach-migration/ 底下(報表含資料內容,不能留在 repo) */
+export const OUT_DIR = process.env.CONTRACT_OUT_DIR || join(DEV_DIR, "out");
 
 /** 基準版:預設 = 本分支與 origin/main 的分岔點(= 改寫前的正式版);可用 CONTRACT_BASELINE_REF 覆寫 */
 export function ensureBaseline(): string {
@@ -49,8 +50,9 @@ function commonEnv(): NodeJS.ProcessEnv {
     FRONTEND_URL: "http://127.0.0.1:5173",
     SITE_URL: "https://aaron-coach.example.test",
     OAUTH_CALLBACK_BASE_URL: "http://127.0.0.1:5173",
-    COACH_EMAIL: "coach.aaron@example.test",
-    DEVELOPER_EMAIL: "admin.dev@example.test",
+    // 真資料對照:身分改成資料庫裡實際存在的使用者(realdata/cases.ts realIdentities()),兩邊同值
+    COACH_EMAIL: process.env.CONTRACT_COACH_EMAIL || "coach.aaron@example.test",
+    DEVELOPER_EMAIL: process.env.CONTRACT_DEVELOPER_EMAIL || "admin.dev@example.test",
     INDEXNOW_DISABLED: "1",
     SUPABASE_ANON_KEY: env.ANON_KEY,
     SUPABASE_SERVICE_KEY: env.SERVICE_KEY,

@@ -24,8 +24,8 @@ psql_db postgres -c "DROP DATABASE IF EXISTS scratch_real WITH (FORCE)" -c "CREA
   echo "-- 依賴(由 00-supabase-stubs.sql 提供):auth.uid()/auth.email()(policy 與 is_admin() 用)、auth.users(id)(users.auth_id 外鍵)。"
   echo "-- ====================================================================="
   "${COMPOSE[@]}" exec -T pg pg_dump -U postgres -d scratch_real --schema-only --schema=public \
-    --no-owner --no-privileges --no-publications --no-subscriptions --no-comments \
-    | grep -vE '^\\(restrict|unrestrict) ' | grep -v '^CREATE SCHEMA public;'
+    --no-owner --no-privileges --no-publications --no-subscriptions \
+    | grep -vE '^\\(restrict|unrestrict) ' | grep -v '^CREATE SCHEMA public;' | grep -v "^COMMENT ON SCHEMA public IS 'standard public schema';"
 } >"$OUT"
 psql_db postgres -c "DROP DATABASE scratch_real WITH (FORCE)" >/dev/null
 echo "已寫入 ${OUT#"$REPO_DIR"/}($(grep -c '^CREATE TABLE' "$OUT") 張表、$(grep -c '^CREATE VIEW' "$OUT") 個 view)"

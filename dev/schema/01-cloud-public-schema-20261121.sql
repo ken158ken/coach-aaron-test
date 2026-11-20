@@ -32,6 +32,12 @@ SET row_security = off;
 
 
 --
+-- Name: SCHEMA public; Type: COMMENT; Schema: -; Owner: -
+--
+
+
+
+--
 -- Name: is_admin(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -127,6 +133,13 @@ CREATE TABLE public.admin_whitelist (
     display_name character varying(50) DEFAULT ''::character varying,
     CONSTRAINT email_or_phone CHECK (((email IS NOT NULL) OR (phone_number IS NOT NULL)))
 );
+
+
+--
+-- Name: COLUMN admin_whitelist.display_name; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.admin_whitelist.display_name IS '客戶面顯示名稱（如：Aaron 教練、小恩・網站管理員）';
 
 
 --
@@ -261,6 +274,41 @@ CREATE TABLE public.articles (
     related_course_id integer,
     CONSTRAINT articles_status_check CHECK (((status)::text = ANY (ARRAY[('draft'::character varying)::text, ('published'::character varying)::text, ('archived'::character varying)::text])))
 );
+
+
+--
+-- Name: COLUMN articles.article_keywords; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.articles.article_keywords IS '文章關鍵字，逗號分隔';
+
+
+--
+-- Name: COLUMN articles.article_category; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.articles.article_category IS '文章分類，逗號分隔';
+
+
+--
+-- Name: COLUMN articles.article_banner_url; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.articles.article_banner_url IS '內頁頂部全寬橫幅圖片（Cloudinary URL），縮圖 article_thumbnail_url 用於列表卡片';
+
+
+--
+-- Name: COLUMN articles.answer_summary; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.articles.answer_summary IS 'AEO：一句話直接回答本文主題（≤ 300 字純文字），供 AI 摘要與 meta description 引用';
+
+
+--
+-- Name: COLUMN articles.faq; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.articles.faq IS 'AEO：[{question,answer}] 純文字，前端轉 FAQPage JSON-LD；≤ 10 題';
 
 
 --
@@ -659,6 +707,90 @@ CREATE TABLE public.courses (
 
 
 --
+-- Name: COLUMN courses.course_keywords; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.courses.course_keywords IS '課程關鍵字，逗號分隔';
+
+
+--
+-- Name: COLUMN courses.course_category; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.courses.course_category IS '課程分類，逗號分隔';
+
+
+--
+-- Name: COLUMN courses.course_level; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.courses.course_level IS '課程難度: beginner, intermediate, advanced';
+
+
+--
+-- Name: COLUMN courses.lessons_count; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.courses.lessons_count IS '課程包含的課堂數';
+
+
+--
+-- Name: COLUMN courses.course_banner_url; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.courses.course_banner_url IS '內頁頂部全寬橫幅圖片（Cloudinary URL），縮圖 course_thumbnail_url 用於列表卡片';
+
+
+--
+-- Name: COLUMN courses.seo_title; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.courses.seo_title IS 'SEO 專用標題（<title>/og:title 用；NULL 時 fallback course_title）';
+
+
+--
+-- Name: COLUMN courses.seo_description; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.courses.seo_description IS 'SEO 專用描述（meta description 用；NULL 時 fallback course_description）';
+
+
+--
+-- Name: COLUMN courses.seo_keywords; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.courses.seo_keywords IS 'SEO 專用關鍵字（逗號分隔；NULL 時 fallback course_keywords）';
+
+
+--
+-- Name: COLUMN courses.seo_title_en; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.courses.seo_title_en IS 'SEO title (English)';
+
+
+--
+-- Name: COLUMN courses.seo_description_en; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.courses.seo_description_en IS 'SEO description (English)';
+
+
+--
+-- Name: COLUMN courses.seo_keywords_en; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.courses.seo_keywords_en IS 'SEO keywords (English, comma-separated)';
+
+
+--
+-- Name: COLUMN courses.answer_summary; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.courses.answer_summary IS 'AEO：一句話說明這門課解決什麼問題（≤ 300 字純文字）';
+
+
+--
 -- Name: courses_course_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -887,6 +1019,27 @@ CREATE TABLE public.lp_leads (
 
 
 --
+-- Name: TABLE lp_leads; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.lp_leads IS 'Landing Page 表單報名（不自動過期，需人工處理）';
+
+
+--
+-- Name: COLUMN lp_leads.answers; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_leads.answers IS '完整逐題答案 JSON，key 為題目文字';
+
+
+--
+-- Name: COLUMN lp_leads.summary; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_leads.summary IS '逐行摘要，教練端直接閱讀用';
+
+
+--
 -- Name: lp_leads_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -922,6 +1075,27 @@ CREATE TABLE public.lp_project_field_values (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
+
+
+--
+-- Name: TABLE lp_project_field_values; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.lp_project_field_values IS '專案欄位覆寫值，只存與模板預設不同的欄位';
+
+
+--
+-- Name: COLUMN lp_project_field_values.cloudinary_url; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_project_field_values.cloudinary_url IS 'Cloudinary 圖片/影片 URL，禁止存二進位';
+
+
+--
+-- Name: COLUMN lp_project_field_values.cloudinary_public_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_project_field_values.cloudinary_public_id IS 'Cloudinary public_id，供刪除/替換管理用';
 
 
 --
@@ -977,6 +1151,41 @@ CREATE TABLE public.lp_projects (
 
 
 --
+-- Name: TABLE lp_projects; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.lp_projects IS 'Landing Page 專案實例，每個上線頁面一列';
+
+
+--
+-- Name: COLUMN lp_projects.hero_image_url; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_projects.hero_image_url IS 'Cloudinary URL，禁止存二進位';
+
+
+--
+-- Name: COLUMN lp_projects.logo_url; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_projects.logo_url IS 'Cloudinary URL，禁止存二進位';
+
+
+--
+-- Name: COLUMN lp_projects.og_image_url; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_projects.og_image_url IS 'Cloudinary URL，建議 1200x630 px';
+
+
+--
+-- Name: COLUMN lp_projects.variant_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_projects.variant_id IS '套用的樣式 variant；NULL = 使用模板預設 color_vars';
+
+
+--
 -- Name: lp_projects_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -1010,6 +1219,20 @@ CREATE TABLE public.lp_template_field_options (
     sort_order integer DEFAULT 0 NOT NULL,
     is_default boolean DEFAULT false NOT NULL
 );
+
+
+--
+-- Name: TABLE lp_template_field_options; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.lp_template_field_options IS 'select/option_group 欄位的選項定義';
+
+
+--
+-- Name: COLUMN lp_template_field_options.thumbnail_url; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_template_field_options.thumbnail_url IS 'Cloudinary 選項縮圖（色塊圖/產品圖），只存 URL';
 
 
 --
@@ -1061,6 +1284,48 @@ CREATE TABLE public.lp_template_fields (
 
 
 --
+-- Name: TABLE lp_template_fields; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.lp_template_fields IS 'Landing Page 模板的可編輯欄位定義';
+
+
+--
+-- Name: COLUMN lp_template_fields.field_kind; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_template_fields.field_kind IS '欄位種類:
+  plain_text       — 單行文字
+  long_text        — 多行文字
+  rich_text        — 富文字（HTML）
+  url              — URL 字串
+  cloudinary_image — Cloudinary 圖片 URL（不存二進位）
+  cloudinary_video — Cloudinary 影片 URL（不存二進位）
+  color_hex        — CSS 顏色值
+  number           — 數值
+  boolean          — 開關
+  select           — 單選（配合 field_options）
+  option_group     — 多選規格群組（顏色/尺寸/方案）
+  form_input       — 表單欄位描述器
+  price_text       — 價格文字（NT$32,800）
+  cta_label        — CTA 按鈕文案
+  icon_name        — Icon 識別字串
+  badge_text       — 徽章短文字
+  stat_item        — 統計項目 JSON {value, label, unit}
+  feature_item     — 功能項目 JSON {icon, title, desc}
+  testimonial_item — 客戶見證 JSON {quote, author, role, avatar_url}
+  faq_item         — FAQ JSON {question, answer}
+  json_array       — 通用 JSON 陣列';
+
+
+--
+-- Name: COLUMN lp_template_fields.jsx_prop_path; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_template_fields.jsx_prop_path IS 'JSX 元件接收此欄位的 prop 路徑';
+
+
+--
 -- Name: lp_template_fields_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -1101,6 +1366,20 @@ CREATE TABLE public.lp_template_sections (
 
 
 --
+-- Name: TABLE lp_template_sections; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.lp_template_sections IS 'Landing Page 模板的語意化區塊定義';
+
+
+--
+-- Name: COLUMN lp_template_sections.thumbnail_url; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_template_sections.thumbnail_url IS 'Cloudinary 區塊截圖 URL';
+
+
+--
 -- Name: lp_template_sections_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -1135,6 +1414,20 @@ CREATE TABLE public.lp_template_variants (
     sort_order integer DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL
 );
+
+
+--
+-- Name: TABLE lp_template_variants; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.lp_template_variants IS 'Landing Page 模板的多種配色/樣式方案，套用時覆蓋 lp_templates.color_vars';
+
+
+--
+-- Name: COLUMN lp_template_variants.color_vars; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_template_variants.color_vars IS '{"primary":"#c5a059","bg":"#0a0a0a","surface":"#141414","text":"#fff","muted":"#888","border":"rgba(255,255,255,0.1)"}';
 
 
 --
@@ -1184,6 +1477,41 @@ CREATE TABLE public.lp_templates (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
+
+
+--
+-- Name: TABLE lp_templates; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.lp_templates IS 'Landing Page 模板定義，每份 HTML 模板對應一列';
+
+
+--
+-- Name: COLUMN lp_templates.thumbnail_url; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_templates.thumbnail_url IS 'Cloudinary 縮圖 URL，禁止存二進位，只存 URL';
+
+
+--
+-- Name: COLUMN lp_templates.preview_url; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_templates.preview_url IS 'Cloudinary 全尺寸截圖 URL（Aceternity link-preview hover 用）';
+
+
+--
+-- Name: COLUMN lp_templates.jsx_component_key; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_templates.jsx_component_key IS '對應的 React 元件 key，如 ProductShopLP';
+
+
+--
+-- Name: COLUMN lp_templates.color_vars; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.lp_templates.color_vars IS 'CSS :root 變數 JSON，如 {"--accent":"#ef4444"}';
 
 
 --
@@ -1657,6 +1985,13 @@ CREATE TABLE public.testimonial_config (
 
 
 --
+-- Name: COLUMN testimonial_config.card_layout; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.testimonial_config.card_layout IS '見證卡片版型：portrait（直立 coverflow）/ landscape（橫式 coverflow）/ quote-grid（三欄引言牆）';
+
+
+--
 -- Name: testimonial_slides; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1709,6 +2044,13 @@ CREATE TABLE public.traffic_events (
     lang text,
     CONSTRAINT traffic_events_source_class_check CHECK ((source_class = ANY (ARRAY['ai'::text, 'search'::text, 'social'::text, 'direct'::text, 'other'::text])))
 );
+
+
+--
+-- Name: TABLE traffic_events; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.traffic_events IS 'AEO/GEO 來源量測：每個頁面瀏覽一列。刻意不存 IP/UA/cookie，referrer 只留 host，無個資。';
 
 
 --
@@ -1923,6 +2265,13 @@ CREATE TABLE public.users (
 
 
 --
+-- Name: COLUMN users.avatar_base64; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.users.avatar_base64 IS '使用者頭像 base64 字串（圓形裁剪、壓縮畫質後儲存）';
+
+
+--
 -- Name: users_user_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -2018,6 +2367,13 @@ CREATE VIEW public.vw_lp_project_resolved_fields AS
      JOIN public.lp_template_fields f ON ((f.template_id = t.id)))
      LEFT JOIN public.lp_template_sections s ON ((s.id = f.section_id)))
      LEFT JOIN public.lp_project_field_values v ON (((v.project_id = p.id) AND (v.field_id = f.id))));
+
+
+--
+-- Name: VIEW vw_lp_project_resolved_fields; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON VIEW public.vw_lp_project_resolved_fields IS '解析後的 Landing Page 欄位值，cloudinary_url 為圖片 URL（非二進位）';
 
 
 --
