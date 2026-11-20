@@ -5,7 +5,7 @@
  *   auth/          → auth.service, user.service
  *   content/       → article, course, video, lesson
  *   site/          → content(文案), marquee, podcast, slides, landing
- *   social/        → chat, presence, realtime, supabase.client
+ *   social/        → chat, presence, realtime(SSE 即時通訊,realtime.client)
  *   booking/       → booking, coach
  *   notifications/ → notification, pushSubscription
  *

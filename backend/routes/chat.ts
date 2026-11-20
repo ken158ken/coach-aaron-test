@@ -9,18 +9,19 @@
  *   - 群組：只有 admin_whitelist 成員能建立 / 加成員 / 移成員
  *   - 訊息：只有對話的 participant 能讀寫
  *
- * Realtime：寫入訊息後，後端在 channel `conv-{uuid}` broadcast 'new_message'
+ * Realtime：寫入訊息後，後端經 realtime/publish(PG NOTIFY)推 'new_message' 給該對話目前的成員(SSE,見 docs/即時通訊.md)
  */
 
 import express, { Request, Response, Router } from "express";
 import multer from "multer";
-import { supabaseAdmin } from "../config/supabase.js"; // 只用 Storage(聊天圖)與 Realtime(broadcast),W5 / W6 另行處理
+import { supabaseAdmin } from "../config/supabase.js"; // 只用 Storage(聊天圖),W6 另行處理;Realtime 已改 realtime/publish(W5)
 import { badInputAsNull, db, isTooManyRows, likePattern } from "../db/index.js";
 import { authenticateToken } from "../middleware/auth.js";
 import { isAdminEmail } from "../middleware/coachAuth.js";
 import { logger } from "../utils/logger.js";
 import { createNotification } from "../utils/notifications.js";
 import { IMAGE_BUCKETS } from "../utils/imageStorage.js";
+import { publishToConversation } from "../realtime/publish.js";
 
 /** 聊天圖片 bucket（常數集中在 utils/imageStorage.ts） */
 const CHAT_IMAGE_BUCKET = IMAGE_BUCKETS.CHAT;
@@ -138,16 +139,22 @@ async function getUserDisplayName(userId: number): Promise<string> {
 // 取目前 user 是否為 admin（會員 vs 白名單）:原本檔內有一份同 SQL 的 isAdminEmail(不看 error → false),
 // 改用 middleware/coachAuth.ts 已改寫的同名函式(同一條 SQL、任何錯誤 → false,語意相同)
 
-/** 廣播 Realtime 事件 */
+/**
+ * 即時事件(原 Supabase Realtime broadcast 到 `conv-{uuid}`;改成 realtime/publish → PG NOTIFY → SSE)。
+ * 收件人 = 分派當下該對話的 active 成員(left_at IS NULL);members_changed removed 另加被移出的人。
+ * 呼叫時資料已寫入(INSERT … RETURNING 成功之後),失敗只記 warn、不阻擋主流程(與原本相同)。
+ */
 async function broadcast(
   conversationId: string,
-  event: string,
+  event: "new_message" | "members_changed",
   payload: Record<string, unknown>,
 ): Promise<void> {
   try {
-    const ch = supabaseAdmin.channel(`conv-${conversationId}`);
-    // 必須 subscribe 後才能 send（service_role 可以）
-    await ch.send({ type: "broadcast", event, payload });
+    const alsoUserIds =
+      event === "members_changed" && payload.type === "removed" && Array.isArray(payload.userIds)
+        ? (payload.userIds as unknown[]).map(Number)
+        : undefined;
+    await publishToConversation(conversationId, event, payload, { alsoUserIds });
   } catch (err) {
     logger.warn("Realtime 廣播失敗（不阻擋訊息送出）", {
       error: (err as Error)?.message,

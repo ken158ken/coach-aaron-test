@@ -4,7 +4,7 @@
  *
  * 在 <App> 最頂層執行：
  *   1. 拉一次自己的對話清單，拿到所有 conversation IDs
- *   2. 訂閱所有 channel 的 new_message 事件
+ *   2. 訂閱所有對話的 new_message 事件(SSE;重連後重抓對話清單 / 未讀數)
  *   3. 收到事件時：
  *      - 若該訊息屬於目前打開的對話 → 不通知（讓該頁自己處理）
  *      - 否則：增加 unreadTotal、tab title 閃爍、發 toast event
@@ -101,7 +101,7 @@ export function useChatNotifications(): {
         setUnreadTotal((prev) => prev + 1);
         flashTabTitle();
       }
-    });
+    }, refreshConversations);
     return unsub;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, conversations.map((c) => c.id).join(","), location.pathname]);

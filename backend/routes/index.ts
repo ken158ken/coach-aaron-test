@@ -35,6 +35,7 @@ import whispersRoutes    from "./whispers.js";
 import feedbackRoutes    from "./feedback.js";
 import notesRoutes       from "./notes.js";
 import trackRoutes, { trafficAdminRouter } from "./track.js";
+import { registerRealtime } from "../realtime/stream.js";
 
 export function registerRoutes(app: Express): void {
   // ── 認證 ──────────────────────────────────────────────
@@ -71,6 +72,9 @@ export function registerRoutes(app: Express): void {
 
   // ── 通知 ──────────────────────────────────────────────
   app.use("/api/notifications", notificationsRoutes);
+
+  // ── 即時通訊(SSE;取代 Supabase Realtime,見 docs/即時通訊.md)───
+  registerRealtime(app);
 
   // ── 圖片上傳（統一入口） ──────────────────────────────
   app.use("/api/uploads",     uploadsRoutes);

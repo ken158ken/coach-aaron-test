@@ -18,6 +18,7 @@ import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { devEnv, REPO_DIR } from "./lib/devenv.js";
 import { Gateway, type SideEffect } from "./lib/gateway.js";
+import { NotifyTap, splitGatewayEffects } from "./lib/notifyTap.js";
 import { ensureBaseline, startApp, stopApp, OUT_DIR, type AppProc } from "./lib/apps.js";
 import { sides } from "./lib/dbstate.js";
 import { newCtx, normalize, sortUnordered, dropIgnored, deepDiff, setFreshSince, compareRowSets, canonicalSort, type Diff } from "./lib/compare.js";
@@ -131,6 +132,9 @@ async function main() {
   const gwOld = new Gateway("old", env.PGRST_URL, PORTS.oldGw);
   const gwNew = new Gateway("new", `http://127.0.0.1:${env.PGRST_CAND_PORT || "55435"}`, PORTS.newGw);
   await gwOld.start(); await gwNew.start();
+  // NEW 的即時事件走 PG NOTIFY(W5)→ 在 cand 上 LISTEN 擷取,與 OLD 的 Realtime 廣播換算成同一形狀比對
+  const tapNew = new NotifyTap(env.CAND_URL);
+  await tapNew.start();
   let apps: AppProc[] = [];
   const results: Result[] = [];
   const runStart = Date.now();
@@ -152,12 +156,15 @@ async function main() {
     for (let i = 0; i < selected.length; i++) {
       const { file, c } = selected[i];
       if (dirty || c.write) { await Promise.all([db.oracle.reset(), db.cand.reset()]); dirty = false; }
-      gwOld.takeEffects(); gwNew.takeEffects();
+      gwOld.takeEffects(); gwNew.takeEffects(); await tapNew.take();
       const token = tokenFor(c.as ?? "guest", env.APP_JWT_SECRET);
       const ip = `10.77.${(i >> 8) & 255}.${i & 255}`;
       const [ro, rn] = await Promise.all([send(oldApp.base, c, token, ip), send(newApp.base, c, token, ip)]);
       if (c.write) await new Promise((r) => setTimeout(r, 250)); // 等「回應後才做」的非同步寫入(通知等)
       const [effO, effN]: SideEffect[][] = [gwOld.takeEffects(), gwNew.takeEffects()];
+      // Storage 呼叫與即時事件分兩份清單比(各自比順序;兩個系統之間的先後沒有意義,NEW 的兩者也來自不同管道)
+      const sideO = splitGatewayEffects(effO), sideN = splitGatewayEffects(effN);
+      sideN.realtime.push(...(await tapNew.take()));
       if (TAMPER_CAND && c.write) await db.cand.pool.query(TAMPER_CAND); // 框架自我測試:故意弄髒 cand,應該要被抓到
       const [fo, fn] = await Promise.all([db.oracle.fingerprint(), db.cand.fingerprint()]);
       const chO = changed(db.oracle.baseline, fo), chN = changed(db.cand.baseline, fn);
@@ -174,11 +181,12 @@ async function main() {
       diffs.push(...deepDiff(ro.headers, rn.headers, "標頭"));
       diffs.push(...deepDiff(bo, bn, "$"));
       const effIgnore = (c.effects?.ignore ?? []).map((u) => u.path);
-      const prepEff = (effs: SideEffect[], ctx: ReturnType<typeof newCtx>) => {
+      const prepEff = (effs: unknown[], ctx: ReturnType<typeof newCtx>) => {
         const dropped = effs.map((e) => dropIgnored(e, effIgnore));
         return normalize(c.effects?.unordered ? canonicalSort(dropped, ctx) : dropped, ctx);
       };
-      diffs.push(...deepDiff(prepEff(effO, ctxO), prepEff(effN, ctxN), "Storage/Realtime 呼叫"));
+      diffs.push(...deepDiff(prepEff(sideO.storage, ctxO), prepEff(sideN.storage, ctxN), "Storage 呼叫"));
+      diffs.push(...deepDiff(prepEff(sideO.realtime, ctxO), prepEff(sideN.realtime, ctxN), "Realtime 事件"));
       const warnings: string[] = [];
       if (chO.join() !== chN.join()) diffs.push({ path: "寫入的表", old: chO, new: chN });
       const tables = (c.tables ?? [...new Set([...chO, ...chN])].sort()).filter((t) => chO.includes(t) || chN.includes(t));
@@ -211,7 +219,7 @@ async function main() {
     }
   } finally {
     await Promise.all(apps.map(stopApp));
-    await gwOld.stop(); await gwNew.stop();
+    await gwOld.stop(); await gwNew.stop(); await tapNew.stop();
     await db.oracle.end(); await db.cand.end();
   }
 

@@ -4,7 +4,7 @@
  *
  * 在 <App> 最頂層的 NotificationProvider 執行：
  *   1. 載入自己的通知清單 + 未讀數
- *   2. 訂閱 Supabase Realtime channel `user-{userId}` 的 'new_notification' 事件
+ *   2. 訂閱即時通知(SSE,伺服器只推本人的 'new_notification';也負責設定即時連線的登入身分)
  *   3. 收到新通知 → 加進 list + 增加 unread count
  *   4. 提供 markRead / markAllRead / refresh API
  */
@@ -15,7 +15,7 @@ import {
   notificationService,
   type Notification,
 } from "@/services/notifications/notification.service";
-import { getSupabaseClient } from "@/services/social/supabase.client";
+import { setRealtimeIdentity, subscribeNotifications } from "@/services/social/realtime.service";
 
 const REFRESH_INTERVAL = 60_000;
 
@@ -64,48 +64,29 @@ export function useNotificationsHook(): {
     return () => clearInterval(t);
   }, [refresh]);
 
-  // Realtime 訂閱
-  // ⚠️ supabase-js 是動態 import（見 services/social/supabase.client.ts）：
-  //    未登入訪客（首頁）完全不會下載那支 50KB 的 vendor chunk。
-  //    因為載入是非同步的，cleanup 用 `cancelled` 旗標處理
-  //    「還沒載好就先 unmount / 換使用者」的情況，避免殭屍訂閱。
+  // 即時連線的身分:登入 → 連線(換人會用新身分重連);登出 → 立即關閉。
+  // 本 hook 掛在 <App> 最頂層(NotificationProvider),是全站唯一設定身分的地方。
+  useEffect(() => {
+    setRealtimeIdentity(user ? user.user_id : null);
+  }, [user]);
+
+  // 即時通知(SSE;伺服器只推本人的通知,見 services/social/realtime.client.ts)
+  //   連上 / 重連時 onResync → 重抓清單(補斷線期間漏掉的通知)
   useEffect(() => {
     if (!user) return;
-    let cancelled = false;
-    let cleanup: (() => void) | null = null;
-
-    void getSupabaseClient()
-      .then((client) => {
-        const channel = client.channel(`user-${user.user_id}`, {
-          config: { broadcast: { self: false } },
-        });
-        cleanup = () => {
-          void client.removeChannel(channel);
-        };
-        if (cancelled) {
-          cleanup();
-          return;
-        }
-        channel.on("broadcast", { event: "new_notification" }, ({ payload }) => {
-          const n = payload as Notification;
-          if (!n || typeof n.id !== "number") return;
-          if (seenIds.current.has(n.id)) return;
-          seenIds.current.add(n.id);
-          setNotifications((prev) => [n, ...prev].slice(0, 30));
-          if (!n.is_read) setUnreadCount((c) => c + 1);
-        });
-        channel.subscribe();
-      })
-      .catch((err) => {
-        console.warn("[notifications] Supabase client 載入失敗", err);
-      });
-
-    return () => {
-      cancelled = true;
-      cleanup?.();
-      cleanup = null;
-    };
-  }, [user]);
+    return subscribeNotifications<Notification>(
+      (n) => {
+        if (!n || typeof n.id !== "number") return;
+        if (seenIds.current.has(n.id)) return;
+        seenIds.current.add(n.id);
+        setNotifications((prev) => [n, ...prev].slice(0, 30));
+        if (!n.is_read) setUnreadCount((c) => c + 1);
+      },
+      () => {
+        void refresh();
+      },
+    );
+  }, [user, refresh]);
 
   const markRead = useCallback(async (id: number) => {
     setNotifications((prev) =>

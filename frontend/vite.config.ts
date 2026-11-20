@@ -244,9 +244,6 @@ export default defineConfig(({ command, isSsrBuild }) => {
                 )
                   return "vendor-avatar";
 
-                // 聊天室 realtime
-                if (id.includes("@supabase")) return "vendor-supabase";
-
                 // 日期處理
                 if (id.includes("react-day-picker") || id.includes("date-fns"))
                   return "vendor-date";

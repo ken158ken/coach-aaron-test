@@ -99,14 +99,42 @@ export function useConversationMessages(conversationId: string | null): {
     refresh();
   }, [refresh]);
 
-  // Realtime 訂閱
+  /**
+   * 補漏:即時連線連上 / 重連後重抓最新一頁,只補進還沒有的訊息(不覆蓋畫面上的樂觀更新)。
+   * 若最新一頁跟手上的完全沒有交集(斷線期間超過一頁的新訊息)→ 整個換成最新一頁。
+   */
+  const resync = useCallback(async () => {
+    if (!conversationId) return;
+    try {
+      const data = await chatService.getMessages(conversationId, { limit: 50 });
+      const known = seenIds.current;
+      if (known.size > 0 && data.length >= 50 && !data.some((m) => known.has(m.id))) {
+        seenIds.current = new Set(data.map((m) => m.id));
+        setMessages(data);
+        return;
+      }
+      const fresh = data.filter((m) => !known.has(m.id));
+      if (!fresh.length) return;
+      fresh.forEach((m) => known.add(m.id));
+      setMessages((prev) =>
+        [...prev, ...fresh].sort(
+          (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at),
+        ),
+      );
+    } catch {
+      /* 下次重連 / 重新整理再補 */
+    }
+  }, [conversationId]);
+
+  // 即時訂閱(SSE;伺服器只推「目前是成員」的對話)
   useEffect(() => {
     if (!conversationId) return;
     const unsub = subscribeConversation(conversationId, {
       onNewMessage: (m) => appendLocal(m),
+      onResync: () => void resync(),
     });
     return unsub;
-  }, [conversationId, appendLocal]);
+  }, [conversationId, appendLocal, resync]);
 
   return { messages, loading, appendLocal, replaceLocal, removeLocal, refresh };
 }

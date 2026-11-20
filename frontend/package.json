@@ -10,7 +10,8 @@
     "build:client": "vite build --outDir dist/client",
     "build:server": "vite build --ssr src/entry-server.tsx --outDir dist/server",
     "preview": "cross-env NODE_ENV=production node server.js",
-    "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0"
+    "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
+    "test:realtime": "node --import ../backend/node_modules/tsx/dist/esm/index.mjs --test scripts/realtime-client.test.ts"
   },
   "dependencies": {
     "@blocknote/core": "^0.54.0",
@@ -28,7 +29,6 @@
     "@mantine/core": "^8.3.18",
     "@mantine/hooks": "^8.3.18",
     "@scena/react-guides": "^0.28.2",
-    "@supabase/supabase-js": "^2.104.1",
     "@tailwindcss/typography": "^0.5.19",
     "@tailwindcss/vite": "^4.3.3",
     "@tiptap/extension-blockquote": "^3.19.0",
