@@ -60,6 +60,8 @@ echo "== 由樣板複製 oracle / cand"
 psql_db postgres -c "CREATE DATABASE oracle TEMPLATE aaron_ref"
 psql_db postgres -c "CREATE DATABASE cand TEMPLATE aaron_ref"
 psql_db postgres -c "ALTER DATABASE oracle SET timezone TO 'UTC'" -c "ALTER DATABASE cand SET timezone TO 'UTC'"
+# oracle 記錄每條 SQL:改寫者可以看 PostgREST(標準答案)實際跑了什麼(規範 §1)
+psql_db postgres -c "ALTER DATABASE oracle SET log_statement TO 'all'"
 psql_db cand -1 <"$DEV_DIR/schema/90-cand-strip-supabase.sql"
 psql_db cand -c "SELECT _dev.take_snapshot()" >/dev/null
 
