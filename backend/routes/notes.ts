@@ -1,7 +1,7 @@
 /**
  * @fileoverview 客戶筆記本（阿倫 × 客戶「雙人共筆」，Notion 式頁面樹 + /database 看板）
  *
- * 權限模型（DB 走 supabaseAdmin 繞過 RLS，存取控制全在這一層）：
+ * 權限模型（DB 走 db 模組直連、沒有 RLS，存取控制全在這一層）：
  *   - coach 本人 / admin_whitelist → 所有筆記本完全存取（role: owner）
  *   - 客戶 → 僅 client_user_id = 自己的筆記本，且該 course_id 在 user_courses
  *     有有效授權（is_active 且未過期）→ 與教練同等編輯權（role: client）
@@ -25,7 +25,7 @@
  */
 
 import express, { Request, Response, Router } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db, isUniqueViolation, patchSet } from "../db/index.js";
 import { authenticateToken } from "../middleware/auth.js";
 import {
   requireCoachOrAdmin,
@@ -36,6 +36,36 @@ import { createNotification } from "../utils/notifications.js";
 import { logger } from "../utils/logger.js";
 
 const router: Router = express.Router();
+
+// =======================================================
+// SQL(具名常數;值一律 $n 參數)
+// =======================================================
+
+/**
+ * 筆記本列表:sort_order 是 040 新欄位,原程式在欄位不存在時退回 updated_at 排序(容錯)→ 保留兩條常數 SQL。
+ * $1 = client_user_id(owner 給 null = 不篩)
+ */
+const NOTEBOOKS_LIST_SQL = `
+  SELECT id, client_user_id, course_id, title, root_page_id, sort_order, updated_at, created_at
+    FROM notebooks
+   WHERE deleted_at IS NULL AND ($1::int IS NULL OR client_user_id = $1)
+   ORDER BY sort_order ASC, id ASC`;
+const NOTEBOOKS_LIST_LEGACY_SQL = `
+  SELECT id, client_user_id, course_id, title, root_page_id, updated_at, created_at
+    FROM notebooks
+   WHERE deleted_at IS NULL AND ($1::int IS NULL OR client_user_id = $1)
+   ORDER BY updated_at DESC`;
+
+/** PATCH /notebooks/:id 可能出現的欄位 */
+const NOTEBOOK_PATCH_COLS = ["title", "client_user_id", "sort_order", "updated_at"] as const;
+/** PATCH /pages/:id 可能出現的欄位(meta + stamp + content 樂觀鎖) */
+const PAGE_PATCH_COLS = [
+  "title", "icon", "category_id", "sort_order", "categories", "updated_at", "updated_by", "content", "version",
+] as const;
+/** POST /pages/:id/move 可能出現的欄位 */
+const PAGE_MOVE_COLS = ["parent_id", "ancestors", "updated_at", "updated_by", "sort_order", "category_id"] as const;
+/** DELETE /pages/:id 本頁的欄位 */
+const PAGE_DELETE_COLS = ["deleted_at", "updated_by"] as const;
 
 // =======================================================
 // 常數與驗證
@@ -103,13 +133,17 @@ async function hasActiveCourseAccess(
   userId: number,
   courseId: number,
 ): Promise<boolean> {
-  const { data, error } = await supabaseAdmin
-    .from("user_courses")
-    .select("user_course_id, access_expires_at")
-    .eq("user_id", userId)
-    .eq("course_id", courseId)
-    .eq("is_active", true);
-  if (error || !data) return false;
+  // 原 `if (error || !data) return false`:查詢錯誤 = 沒有授權
+  let data: { user_course_id: number; access_expires_at: string | null }[];
+  try {
+    data = await db.many(
+      `SELECT user_course_id, access_expires_at FROM user_courses
+        WHERE user_id = $1 AND course_id = $2 AND is_active = true`,
+      [userId, courseId],
+    );
+  } catch {
+    return false;
+  }
   const now = Date.now();
   return data.some(
     (r) => !r.access_expires_at || new Date(r.access_expires_at).getTime() > now,
@@ -135,13 +169,10 @@ async function resolveNotebookAccess(
   req: Request,
   notebookId: number,
 ): Promise<{ role: NoteRole; notebook: NotebookRow } | null> {
-  const { data: nb, error } = await supabaseAdmin
-    .from("notebooks")
-    .select("id, client_user_id, course_id, title, root_page_id")
-    .eq("id", notebookId)
-    .is("deleted_at", null)
-    .maybeSingle();
-  if (error) throw error;
+  const nb = await db.maybeOne<NotebookRow>(
+    `SELECT id, client_user_id, course_id, title, root_page_id FROM notebooks WHERE id = $1 AND deleted_at IS NULL`,
+    [notebookId],
+  );
   if (!nb) return null;
 
   if (await isOwnerRequester(req)) return { role: "owner", notebook: nb };
@@ -161,13 +192,10 @@ async function resolvePageAccess(
   req: Request,
   pageId: number,
 ): Promise<{ role: NoteRole; notebook: NotebookRow; page: PageCore } | null> {
-  const { data: page, error } = await supabaseAdmin
-    .from("note_pages")
-    .select("id, notebook_id, parent_id, ancestors, type, title")
-    .eq("id", pageId)
-    .is("deleted_at", null)
-    .maybeSingle();
-  if (error) throw error;
+  const page = await db.maybeOne<PageCore>(
+    `SELECT id, notebook_id, parent_id, ancestors, type, title FROM note_pages WHERE id = $1 AND deleted_at IS NULL`,
+    [pageId],
+  );
   if (!page) return null;
   const access = await resolveNotebookAccess(req, page.notebook_id);
   if (!access) return null;
@@ -226,29 +254,21 @@ async function grantCourseAccess(
   userId: number,
   courseId: number,
 ): Promise<{ reactivated: boolean }> {
-  const { data: existing, error: exErr } = await supabaseAdmin
-    .from("user_courses")
-    .select("user_course_id")
-    .eq("user_id", userId)
-    .eq("course_id", courseId)
-    .limit(1)
-    .maybeSingle();
-  if (exErr) throw exErr;
+  const existing = await db.maybeOne<{ user_course_id: number }>(
+    `SELECT user_course_id FROM user_courses WHERE user_id = $1 AND course_id = $2 LIMIT 1`,
+    [userId, courseId],
+  );
   if (existing) {
-    const { error } = await supabaseAdmin
-      .from("user_courses")
-      .update({ is_active: true, access_expires_at: null })
-      .eq("user_course_id", existing.user_course_id);
-    if (error) throw error;
+    await db.query(
+      `UPDATE user_courses SET is_active = true, access_expires_at = NULL WHERE user_course_id = $1`,
+      [existing.user_course_id],
+    );
     return { reactivated: true };
   }
-  const { error } = await supabaseAdmin.from("user_courses").insert({
-    user_id: userId,
-    course_id: courseId,
-    order_id: null,
-    is_active: true,
-  });
-  if (error) throw error;
+  await db.query(
+    `INSERT INTO user_courses (user_id, course_id, order_id, is_active) VALUES ($1, $2, NULL, true)`,
+    [userId, courseId],
+  );
   return { reactivated: false };
 }
 
@@ -266,27 +286,15 @@ router.get(
       const userId = Number(req.user?.userId);
 
       // sort_order 為 040 新欄位：未貼時整段退回 updated_at 排序（容錯，不 503）
-      const buildQuery = (withSort: boolean) => {
-        let q = supabaseAdmin
-          .from("notebooks")
-          .select(
-            withSort
-              ? "id, client_user_id, course_id, title, root_page_id, sort_order, updated_at, created_at"
-              : "id, client_user_id, course_id, title, root_page_id, updated_at, created_at",
-          )
-          .is("deleted_at", null);
-        q = withSort
-          ? q.order("sort_order", { ascending: true }).order("id", { ascending: true })
-          : q.order("updated_at", { ascending: false });
-        if (!owner) q = q.eq("client_user_id", userId);
-        return q;
-      };
-      let { data: notebooks, error } = await buildQuery(true);
-      if (error && isMissingTable(error)) {
-        ({ data: notebooks, error } = await buildQuery(false));
+      const clientFilter = owner ? null : userId;
+      let notebooks: unknown[];
+      try {
+        notebooks = await db.many(NOTEBOOKS_LIST_SQL, [clientFilter]);
+      } catch (e) {
+        if (!isMissingTable(e)) throw e;
+        notebooks = await db.many(NOTEBOOKS_LIST_LEGACY_SQL, [clientFilter]);
       }
-      if (error) throw error;
-      let rows = (notebooks || []) as unknown as Array<{
+      let rows = notebooks as Array<{
         id: number;
         client_user_id: number;
         course_id: number;
@@ -299,15 +307,20 @@ router.get(
       // 客戶：過濾掉沒有有效課程授權的
       if (!owner && rows.length > 0) {
         const courseIds = [...new Set(rows.map((n) => n.course_id))];
-        const { data: grants } = await supabaseAdmin
-          .from("user_courses")
-          .select("course_id, access_expires_at")
-          .eq("user_id", userId)
-          .eq("is_active", true)
-          .in("course_id", courseIds);
+        // 原程式不看 error(查不到 = 全部沒授權)→ 錯誤當空陣列
+        let grants: { course_id: number; access_expires_at: string | null }[] = [];
+        try {
+          grants = await db.many(
+            `SELECT course_id, access_expires_at FROM user_courses
+              WHERE user_id = $1 AND is_active = true AND course_id = ANY($2::int[])`,
+            [userId, courseIds],
+          );
+        } catch {
+          grants = [];
+        }
         const now = Date.now();
         const ok = new Set(
-          (grants || [])
+          grants
             .filter(
               (g) =>
                 !g.access_expires_at ||
@@ -321,26 +334,27 @@ router.get(
       // 附上客戶與課程名稱（owner 端管理需要；client 端顯示課程名）
       const userIds = [...new Set(rows.map((n) => n.client_user_id))];
       const courseIds = [...new Set(rows.map((n) => n.course_id))];
-      const [usersRes, coursesRes] = await Promise.all([
+      // 原程式只取 .data、不看 error(查不到就顯示空字串)→ 錯誤當空陣列
+      const [usersData, coursesData] = await Promise.all([
         userIds.length
-          ? supabaseAdmin
-              .from("users")
-              .select("user_id, display_name, email")
-              .in("user_id", userIds)
-          : Promise.resolve({ data: [] as Array<{ user_id: number; display_name: string | null; email: string }> }),
+          ? db
+              .many<{ user_id: number; display_name: string | null; email: string }>(
+                `SELECT user_id, display_name, email FROM users WHERE user_id = ANY($1::int[])`,
+                [userIds],
+              )
+              .catch(() => [])
+          : Promise.resolve([] as Array<{ user_id: number; display_name: string | null; email: string }>),
         courseIds.length
-          ? supabaseAdmin
-              .from("courses")
-              .select("course_id, course_title")
-              .in("course_id", courseIds)
-          : Promise.resolve({ data: [] as Array<{ course_id: number; course_title: string }> }),
+          ? db
+              .many<{ course_id: number; course_title: string }>(
+                `SELECT course_id, course_title FROM courses WHERE course_id = ANY($1::int[])`,
+                [courseIds],
+              )
+              .catch(() => [])
+          : Promise.resolve([] as Array<{ course_id: number; course_title: string }>),
       ]);
-      const userMap = new Map(
-        (usersRes.data || []).map((u) => [u.user_id, u]),
-      );
-      const courseMap = new Map(
-        (coursesRes.data || []).map((c) => [c.course_id, c]),
-      );
+      const userMap = new Map(usersData.map((u) => [u.user_id, u]));
+      const courseMap = new Map(coursesData.map((c) => [c.course_id, c]));
 
       res.json({
         role: owner ? "owner" : "client",
@@ -382,9 +396,14 @@ router.post(
         return;
       }
 
-      const [{ data: user }, { data: course }] = await Promise.all([
-        supabaseAdmin.from("users").select("user_id, display_name").eq("user_id", clientUserId).maybeSingle(),
-        supabaseAdmin.from("courses").select("course_id, course_title").eq("course_id", courseId).maybeSingle(),
+      // 原程式不看 error:查詢失敗 = 不存在(→ 400)
+      const [user, course] = await Promise.all([
+        db
+          .maybeOne(`SELECT user_id, display_name FROM users WHERE user_id = $1`, [clientUserId])
+          .catch(() => null),
+        db
+          .maybeOne(`SELECT course_id, course_title FROM courses WHERE course_id = $1`, [courseId])
+          .catch(() => null),
       ]);
       if (!user) {
         res.status(400).json({ error: "客戶不存在" });
@@ -396,21 +415,26 @@ router.post(
       }
 
       // sort_order 為 040 新欄位：未貼時退回不帶該欄位的插入（容錯）
-      let ins = await supabaseAdmin
-        .from("notebooks")
-        .insert({ client_user_id: clientUserId, course_id: courseId, title, sort_order: Date.now() })
-        .select("id, client_user_id, course_id, title, root_page_id")
-        .single();
-      if (ins.error && isMissingTable(ins.error)) {
-        ins = await supabaseAdmin
-          .from("notebooks")
-          .insert({ client_user_id: clientUserId, course_id: courseId, title })
-          .select("id, client_user_id, course_id, title, root_page_id")
-          .single();
-      }
-      const { data: nb, error: nbErr } = ins;
-      if (nbErr) {
-        if (nbErr.code === "23505") {
+      // 三步(筆記本 → root 頁 → 回填 root_page_id)維持原本的非交易語意:欄位容錯的重試在交易裡做不到
+      // (第一條失敗會讓整個交易作廢),且原程式刻意不看第三步的 error(見回報)
+      let nb: NotebookRow;
+      try {
+        try {
+          nb = await db.one<NotebookRow>(
+            `INSERT INTO notebooks (client_user_id, course_id, title, sort_order) VALUES ($1, $2, $3, $4)
+             RETURNING id, client_user_id, course_id, title, root_page_id`,
+            [clientUserId, courseId, title, Date.now()],
+          );
+        } catch (e) {
+          if (!isMissingTable(e)) throw e;
+          nb = await db.one<NotebookRow>(
+            `INSERT INTO notebooks (client_user_id, course_id, title) VALUES ($1, $2, $3)
+             RETURNING id, client_user_id, course_id, title, root_page_id`,
+            [clientUserId, courseId, title],
+          );
+        }
+      } catch (nbErr) {
+        if (isUniqueViolation(nbErr)) {
           res.status(409).json({ error: "該客戶 × 課程的筆記本已存在" });
           return;
         }
@@ -418,26 +442,18 @@ router.post(
       }
 
       // root：database 頁（Notion 用法的「季方案」看板）
-      const { data: root, error: rootErr } = await supabaseAdmin
-        .from("note_pages")
-        .insert({
-          notebook_id: nb.id,
-          parent_id: null,
-          ancestors: [],
-          type: "database",
-          title,
-          categories: [],
-          created_by: req.user?.userId,
-          updated_by: req.user?.userId,
-        })
-        .select("id")
-        .single();
-      if (rootErr) throw rootErr;
+      const root = await db.one<{ id: number }>(
+        `INSERT INTO note_pages (notebook_id, parent_id, ancestors, type, title, categories, created_by, updated_by)
+         VALUES ($1, NULL, $2, 'database', $3, $4::jsonb, $5, $6) RETURNING id`,
+        [nb.id, [], title, db.json([]), req.user?.userId ?? null, req.user?.userId ?? null],
+      );
 
-      await supabaseAdmin
-        .from("notebooks")
-        .update({ root_page_id: root.id })
-        .eq("id", nb.id);
+      // 原程式不看這步的 error → 錯誤只記 log、照樣回 201
+      try {
+        await db.query(`UPDATE notebooks SET root_page_id = $2 WHERE id = $1`, [nb.id, root.id]);
+      } catch (e) {
+        logger.error("回填 root_page_id 失敗", e as Error, { notebookId: nb.id });
+      }
 
       void createNotification({
         userId: clientUserId,
@@ -469,24 +485,25 @@ router.delete(
         res.status(400).json({ error: "id 格式錯誤" });
         return;
       }
-      const { data, error } = await supabaseAdmin
-        .from("notebooks")
-        .update({ deleted_at: new Date().toISOString() })
-        .eq("id", id)
-        .is("deleted_at", null)
-        .select("id");
-      if (error) throw error;
-      if (!data || data.length === 0) {
+      const data = await db.many(
+        `UPDATE notebooks SET deleted_at = $2 WHERE id = $1 AND deleted_at IS NULL RETURNING id`,
+        [id, new Date().toISOString()],
+      );
+      if (data.length === 0) {
         res.status(404).json({ error: "筆記本不存在" });
         return;
       }
       // 連帶軟刪整本的頁面——否則子頁的 deleted_at 恆為 null，
       // 讀取雖然都經過 notebook 過濾看不到，但資料會無人回收地累積
-      await supabaseAdmin
-        .from("note_pages")
-        .update({ deleted_at: new Date().toISOString() })
-        .eq("notebook_id", id)
-        .is("deleted_at", null);
+      // 原程式不看這步的 error(best-effort 回收)→ 錯誤只記 log;維持非交易
+      try {
+        await db.query(`UPDATE note_pages SET deleted_at = $2 WHERE notebook_id = $1 AND deleted_at IS NULL`, [
+          id,
+          new Date().toISOString(),
+        ]);
+      } catch (e) {
+        logger.error("連帶軟刪筆記本頁面失敗", e as Error, { notebookId: id });
+      }
       res.json({ ok: true });
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
@@ -514,13 +531,10 @@ router.patch(
         res.status(400).json({ error: "id 格式錯誤" });
         return;
       }
-      const { data: nb, error: nbErr } = await supabaseAdmin
-        .from("notebooks")
-        .select("id, client_user_id, course_id, title")
-        .eq("id", id)
-        .is("deleted_at", null)
-        .maybeSingle();
-      if (nbErr) throw nbErr;
+      const nb = await db.maybeOne<Omit<NotebookRow, "root_page_id">>(
+        `SELECT id, client_user_id, course_id, title FROM notebooks WHERE id = $1 AND deleted_at IS NULL`,
+        [id],
+      );
       if (!nb) {
         res.status(404).json({ error: "筆記本不存在" });
         return;
@@ -549,11 +563,10 @@ router.patch(
           return;
         }
         if (cid !== Number(nb.client_user_id)) {
-          const { data: user } = await supabaseAdmin
-            .from("users")
-            .select("user_id")
-            .eq("user_id", cid)
-            .maybeSingle();
+          // 原程式不看 error:查詢失敗 = 不存在(→ 400)
+          const user = await db
+            .maybeOne(`SELECT user_id FROM users WHERE user_id = $1`, [cid])
+            .catch(() => null);
           if (!user) {
             res.status(400).json({ error: "目標會員不存在" });
             return;
@@ -577,14 +590,17 @@ router.patch(
       }
       patch.updated_at = new Date().toISOString();
 
-      const { data: updated, error } = await supabaseAdmin
-        .from("notebooks")
-        .update(patch)
-        .eq("id", id)
-        .select("id, client_user_id, course_id, title, root_page_id")
-        .single();
-      if (error) {
-        if (error.code === "23505") {
+      const set = patchSet(patch, NOTEBOOK_PATCH_COLS, 2);
+      if (!set) throw new Error("更新筆記本:沒有任何欄位"); // 不會發生(至少有 updated_at)
+      let updated: NotebookRow;
+      try {
+        updated = await db.one<NotebookRow>(
+          `UPDATE notebooks SET ${set.sql} WHERE id = $1
+           RETURNING id, client_user_id, course_id, title, root_page_id`,
+          [id, ...set.values],
+        );
+      } catch (error) {
+        if (isUniqueViolation(error)) {
           res.status(409).json({ error: "目標會員已有此課程的筆記本" });
           return;
         }
@@ -630,13 +646,14 @@ router.get(
         res.status(404).json({ error: "筆記本不存在或無權限" });
         return;
       }
-      const { data: pages, error } = await supabaseAdmin
-        .from("note_pages")
-        .select("id, parent_id, type, title, icon, category_id, sort_order, version, updated_at")
-        .eq("notebook_id", id)
-        .is("deleted_at", null)
-        .order("sort_order", { ascending: true });
-      if (error) throw error;
+      const pages = await db.many(
+        `SELECT id, parent_id, type, title, icon, category_id, sort_order, version, updated_at
+           FROM note_pages
+          WHERE notebook_id = $1 AND deleted_at IS NULL
+          ORDER BY sort_order ASC
+          LIMIT 1000`, // 保留 PostgREST 預設上限(KD-06,note_pages 會一直長)
+        [id],
+      );
       res.json({
         role: access.role,
         notebook: {
@@ -646,7 +663,7 @@ router.get(
           courseId: access.notebook.course_id,
           clientUserId: access.notebook.client_user_id,
         },
-        pages: pages || [],
+        pages,
       });
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
@@ -676,12 +693,12 @@ router.get(
         res.status(404).json({ error: "頁面不存在或無權限" });
         return;
       }
-      const { data: page, error } = await supabaseAdmin
-        .from("note_pages")
-        .select("id, notebook_id, parent_id, ancestors, type, title, icon, content, categories, category_id, sort_order, version, updated_at, updated_by")
-        .eq("id", id)
-        .single();
-      if (error) throw error;
+      const page = await db.one(
+        `SELECT id, notebook_id, parent_id, ancestors, type, title, icon, content, categories, category_id,
+                sort_order, version, updated_at, updated_by
+           FROM note_pages WHERE id = $1`,
+        [id],
+      );
       res.json({ role: access.role, page });
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
@@ -714,13 +731,10 @@ router.post(
         res.status(404).json({ error: "筆記本不存在或無權限" });
         return;
       }
-      const { data: parent, error: pErr } = await supabaseAdmin
-        .from("note_pages")
-        .select("id, notebook_id, ancestors")
-        .eq("id", parentId)
-        .is("deleted_at", null)
-        .maybeSingle();
-      if (pErr) throw pErr;
+      const parent = await db.maybeOne<{ id: number; notebook_id: number; ancestors: number[] }>(
+        `SELECT id, notebook_id, ancestors FROM note_pages WHERE id = $1 AND deleted_at IS NULL`,
+        [parentId],
+      );
       if (!parent || Number(parent.notebook_id) !== notebookId) {
         res.status(400).json({ error: "父頁不存在或不屬於此筆記本" });
         return;
@@ -731,23 +745,24 @@ router.post(
           ? req.body.sortOrder
           : Date.now();
 
-      const { data: page, error } = await supabaseAdmin
-        .from("note_pages")
-        .insert({
-          notebook_id: notebookId,
-          parent_id: parentId,
-          ancestors: [...(parent.ancestors || []), parentId],
+      const page = await db.one(
+        `INSERT INTO note_pages
+           (notebook_id, parent_id, ancestors, type, title, category_id, categories, sort_order, created_by, updated_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10)
+         RETURNING id, parent_id, type, title, icon, category_id, sort_order, version, updated_at`,
+        [
+          notebookId,
+          parentId,
+          [...(parent.ancestors || []), parentId],
           type,
           title,
-          category_id: categoryId,
-          categories: type === "database" ? [] : null,
-          sort_order: sortOrder,
-          created_by: req.user?.userId,
-          updated_by: req.user?.userId,
-        })
-        .select("id, parent_id, type, title, icon, category_id, sort_order, version, updated_at")
-        .single();
-      if (error) throw error;
+          categoryId,
+          type === "database" ? db.json([]) : null,
+          sortOrder,
+          req.user?.userId ?? null,
+          req.user?.userId ?? null,
+        ],
+      );
       res.status(201).json(page);
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
@@ -821,7 +836,7 @@ router.patch(
           res.status(400).json({ error: "categories 格式錯誤" });
           return;
         }
-        meta.categories = cats;
+        meta.categories = db.json(cats); // jsonb 欄位
       }
 
       const hasContent = b.content !== undefined;
@@ -846,20 +861,24 @@ router.patch(
           res.status(400).json({ error: "content 更新必須帶當前 version" });
           return;
         }
-        const { data: updated, error } = await supabaseAdmin
-          .from("note_pages")
-          .update({ ...meta, ...stamp, content: b.content, version: version + 1 })
-          .eq("id", id)
-          .eq("version", version)
-          .select("id, version, updated_at")
-          .maybeSingle();
-        if (error) throw error;
+        const set = patchSet(
+          { ...meta, ...stamp, content: db.json(b.content), version: version + 1 },
+          PAGE_PATCH_COLS,
+          3,
+        );
+        if (!set) throw new Error("更新頁面:沒有任何欄位"); // 不會發生(至少有 content)
+        const updated = await db.maybeOne(
+          `UPDATE note_pages SET ${set.sql} WHERE id = $1 AND version = $2 RETURNING id, version, updated_at`,
+          [id, version, ...set.values],
+        );
         if (!updated) {
-          const { data: cur } = await supabaseAdmin
-            .from("note_pages")
-            .select("version, updated_by")
-            .eq("id", id)
-            .single();
+          // 原程式不看 error(取不到就回 currentVersion: null)
+          const cur = await db
+            .maybeOne<{ version: number; updated_by: number | null }>(
+              `SELECT version, updated_by FROM note_pages WHERE id = $1`,
+              [id],
+            )
+            .catch(() => null);
           res.status(409).json({
             error: "內容已被對方更新，請重新載入後再編輯",
             currentVersion: cur?.version ?? null,
@@ -870,13 +889,12 @@ router.patch(
         return;
       }
 
-      const { data: updated, error } = await supabaseAdmin
-        .from("note_pages")
-        .update({ ...meta, ...stamp })
-        .eq("id", id)
-        .select("id, version, updated_at")
-        .single();
-      if (error) throw error;
+      const set = patchSet({ ...meta, ...stamp }, PAGE_PATCH_COLS, 2);
+      if (!set) throw new Error("更新頁面:沒有任何欄位"); // 不會發生(至少有 updated_at)
+      const updated = await db.one(
+        `UPDATE note_pages SET ${set.sql} WHERE id = $1 RETURNING id, version, updated_at`,
+        [id, ...set.values],
+      );
       res.json(updated);
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
@@ -911,13 +929,10 @@ router.post(
         res.status(400).json({ error: "不可移到自己底下" });
         return;
       }
-      const { data: parent, error: pErr } = await supabaseAdmin
-        .from("note_pages")
-        .select("id, notebook_id, ancestors")
-        .eq("id", parentId)
-        .is("deleted_at", null)
-        .maybeSingle();
-      if (pErr) throw pErr;
+      const parent = await db.maybeOne<{ id: number; notebook_id: number; ancestors: number[] }>(
+        `SELECT id, notebook_id, ancestors FROM note_pages WHERE id = $1 AND deleted_at IS NULL`,
+        [parentId],
+      );
       if (!parent || Number(parent.notebook_id) !== access.page.notebook_id) {
         res.status(400).json({ error: "目標父頁不存在或不屬於同一筆記本" });
         return;
@@ -943,37 +958,42 @@ router.post(
             ? req.body.categoryId
             : null;
       }
-      const { error: upErr } = await supabaseAdmin
-        .from("note_pages")
-        .update(patch)
-        .eq("id", id);
-      if (upErr) throw upErr;
+      // 本頁 + 子樹 ancestors 重寫包成一個交易(規範 §6.5):原本逐條非交易,中途失敗會留下半搬移的樹。
+      // 子樹過大 → 整個交易回滾再回 400(原本是本頁已搬、子樹沒動就回 400,見回報)
+      class SubtreeTooLarge extends Error {}
+      let movedSubtreePages: number;
+      try {
+        movedSubtreePages = await db.tx(async (t) => {
+          const set = patchSet(patch, PAGE_MOVE_COLS, 2);
+          if (!set) throw new Error("搬移頁面:沒有任何欄位"); // 不會發生
+          await t.query(`UPDATE note_pages SET ${set.sql} WHERE id = $1`, [id, ...set.values]);
 
-      // 子樹 ancestors 前綴替換：[...舊前綴, id, ...尾段] → [...newAncestors, id, ...尾段]
-      const { data: subtree, error: sErr } = await supabaseAdmin
-        .from("note_pages")
-        .select("id, ancestors")
-        .contains("ancestors", [id])
-        .is("deleted_at", null);
-      if (sErr) throw sErr;
-      const nodes = subtree || [];
-      if (nodes.length > LIMITS.subtreeMax) {
-        res.status(400).json({ error: `子樹過大（>${LIMITS.subtreeMax} 頁），請分段搬移` });
-        return;
-      }
-      for (const node of nodes) {
-        const anc: number[] = node.ancestors || [];
-        const idx = anc.indexOf(id);
-        if (idx < 0) continue;
-        const next = [...newAncestors, ...anc.slice(idx)];
-        const { error: nErr } = await supabaseAdmin
-          .from("note_pages")
-          .update({ ancestors: next })
-          .eq("id", node.id);
-        if (nErr) throw nErr;
+          // 子樹 ancestors 前綴替換：[...舊前綴, id, ...尾段] → [...newAncestors, id, ...尾段]
+          const nodes = await t.many<{ id: number; ancestors: number[] }>(
+            `SELECT id, ancestors FROM note_pages
+              WHERE ancestors @> $1::bigint[] AND deleted_at IS NULL
+              LIMIT 1000`, // 保留 PostgREST 預設上限(KD-06);超過 subtreeMax 本來就拒絕
+            [[id]],
+          );
+          if (nodes.length > LIMITS.subtreeMax) throw new SubtreeTooLarge();
+          for (const node of nodes) {
+            const anc: number[] = node.ancestors || [];
+            const idx = anc.indexOf(id);
+            if (idx < 0) continue;
+            const next = [...newAncestors, ...anc.slice(idx)];
+            await t.query(`UPDATE note_pages SET ancestors = $2 WHERE id = $1`, [node.id, next]);
+          }
+          return nodes.length;
+        });
+      } catch (e) {
+        if (e instanceof SubtreeTooLarge) {
+          res.status(400).json({ error: `子樹過大（>${LIMITS.subtreeMax} 頁），請分段搬移` });
+          return;
+        }
+        throw e;
       }
 
-      res.json({ ok: true, movedSubtreePages: nodes.length });
+      res.json({ ok: true, movedSubtreePages });
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
       logger.error("搬移頁面失敗", err as Error);
@@ -1003,17 +1023,16 @@ router.delete(
         return;
       }
       const now = new Date().toISOString();
-      const { error: e1 } = await supabaseAdmin
-        .from("note_pages")
-        .update({ deleted_at: now, updated_by: req.user?.userId })
-        .eq("id", id);
-      if (e1) throw e1;
-      const { error: e2 } = await supabaseAdmin
-        .from("note_pages")
-        .update({ deleted_at: now })
-        .contains("ancestors", [id])
-        .is("deleted_at", null);
-      if (e2) throw e2;
+      // 本頁 + 子樹軟刪包成交易(規範 §6.5;兩步原本都 throw,正常路徑結果相同)
+      await db.tx(async (t) => {
+        const set = patchSet({ deleted_at: now, updated_by: req.user?.userId }, PAGE_DELETE_COLS, 2);
+        if (!set) throw new Error("刪除頁面:沒有任何欄位"); // 不會發生(至少有 deleted_at)
+        await t.query(`UPDATE note_pages SET ${set.sql} WHERE id = $1`, [id, ...set.values]);
+        await t.query(
+          `UPDATE note_pages SET deleted_at = $2 WHERE ancestors @> $1::bigint[] AND deleted_at IS NULL`,
+          [[id], now],
+        );
+      });
       res.json({ ok: true });
     } catch (err) {
       if (isMissingTable(err)) return missingTableRes(res);
@@ -1040,31 +1059,24 @@ router.post(
         res.status(400).json({ error: "userId 與 courseId 必填" });
         return;
       }
-      const { data: existing, error: exErr } = await supabaseAdmin
-        .from("user_courses")
-        .select("user_course_id, is_active")
-        .eq("user_id", userId)
-        .eq("course_id", courseId)
-        .limit(1)
-        .maybeSingle();
-      if (exErr) throw exErr;
+      const existing = await db.maybeOne<{ user_course_id: number; is_active: boolean | null }>(
+        `SELECT user_course_id, is_active FROM user_courses WHERE user_id = $1 AND course_id = $2 LIMIT 1`,
+        [userId, courseId],
+      );
 
       if (existing) {
-        const { error } = await supabaseAdmin
-          .from("user_courses")
-          .update({ is_active: true, access_expires_at: null })
-          .eq("user_course_id", existing.user_course_id);
-        if (error) throw error;
+        await db.query(
+          `UPDATE user_courses SET is_active = true, access_expires_at = NULL WHERE user_course_id = $1`,
+          [existing.user_course_id],
+        );
         res.json({ ok: true, reactivated: true });
         return;
       }
-      const { error } = await supabaseAdmin.from("user_courses").insert({
-        user_id: userId,
-        course_id: courseId,
-        order_id: null, // 手動開通（fake 購買）：不掛訂單；真金流上線後由結帳流程寫入
-        is_active: true,
-      });
-      if (error) throw error;
+      // 手動開通（fake 購買）：不掛訂單（order_id NULL）；真金流上線後由結帳流程寫入
+      await db.query(
+        `INSERT INTO user_courses (user_id, course_id, order_id, is_active) VALUES ($1, $2, NULL, true)`,
+        [userId, courseId],
+      );
       res.status(201).json({ ok: true, granted: true });
     } catch (err) {
       logger.error("開通課程授權失敗", err as Error);
