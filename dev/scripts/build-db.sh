@@ -51,6 +51,8 @@ load "$DEV_DIR/fixtures/10-fake-users.sql"
 load "$REPO_DIR/database/seed.sql"
 load "$REPO_DIR/database/test_data_rich.sql"
 for f in "$DEV_DIR"/fixtures/2*.sql; do load "$f"; done
+# 各組新增的 fixture(dev/README.md、改寫分工 §2:fixtures/3N-<組>-*.sql)——原本漏載,G3 補上這一行(只新增)
+for f in "$DEV_DIR"/fixtures/3*.sql; do [ -e "$f" ] && load "$f"; done
 
 echo "== 授權與快照"
 load "$DEV_DIR/schema/80-grants-and-snapshot.sql"
