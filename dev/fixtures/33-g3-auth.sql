@@ -36,3 +36,24 @@ INSERT INTO public.user_social_accounts (social_account_id, user_id, provider, p
 INSERT INTO public.lesson_videos (id, title, provider, loom_id, loom_url, thumbnail_url, is_published, sort_order, view_count, created_at, updated_at)
 VALUES (3001, 'G3 唯一索引測試', 'loom', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'https://www.loom.com/share/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
         'https://cdn.loom.com/sessions/thumbnails/g3.jpg', true, 50, 0, '2026-10-01 00:00:00+00', '2026-10-01 00:00:00+00');
+
+-- 圖片清理 cron(imageCron 步驟 2:軟刪除超過 30 天、仍留著圖片欄位 / 內文含 storage 網址的實體)
+INSERT INTO public.courses (course_id, course_title, course_slug, price, status, course_thumbnail_url, course_banner_url, course_content, course_content_en,
+                            created_at, updated_at, deleted_at) VALUES
+ (3001, 'G3 已刪除課程(有圖)', 'g3-deleted-with-images', 100, 'draft', 'https://res.cloudinary.com/demo/g3.jpg', NULL,
+  '<p><img src="https://cdn.example.test/storage/v1/object/public/course-images/3001/a.webp"></p>', NULL,
+  '2025-12-01 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00'),
+ (3002, 'G3 已刪除課程(無圖)', 'g3-deleted-no-images', 100, 'draft', NULL, NULL, '<p>純文字</p>', NULL,
+  '2025-12-01 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00'),
+ (3003, 'G3 剛刪除課程', 'g3-deleted-recently', 100, 'draft', 'https://res.cloudinary.com/demo/g3b.jpg', NULL, NULL, NULL,
+  '2025-12-01 00:00:00', '2026-11-15 00:00:00', '2026-11-15 00:00:00');
+
+INSERT INTO public.lesson_videos (id, title, provider, loom_id, loom_url, thumbnail_url, is_published, sort_order, view_count, created_at, updated_at, deleted_at)
+VALUES (3002, 'G3 已刪除影片', 'loom', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'https://www.loom.com/share/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        'https://cdn.loom.com/sessions/thumbnails/g3del.jpg', false, 51, 0, '2025-12-01 00:00:00+00', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00');
+
+INSERT INTO public.articles (article_id, article_title, article_slug, status, article_thumbnail_url, article_banner_url, article_content, article_content_en,
+                             created_at, updated_at, deleted_at) VALUES
+ (3001, 'G3 已刪除文章', 'g3-deleted-article', 'draft', NULL, 'https://res.cloudinary.com/demo/g3art.jpg', '<p>x</p>',
+  '<img src="https://cdn.example.test/storage/v1/object/public/article-images/3001/b.webp">',
+  '2025-12-01 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00');
