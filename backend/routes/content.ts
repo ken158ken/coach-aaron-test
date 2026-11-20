@@ -4,7 +4,7 @@
  */
 
 import express, { Request, Response, Router } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db, patchSet, badInputAsNull } from "../db/index.js";
 import { authenticateToken, requireAdmin } from "../middleware/auth.js";
 import { isAllowedImageUrl, imageUrlErrorMessage } from "../utils/imageUrl.js";
 import {
@@ -16,6 +16,11 @@ import {
 
 const router: Router = express.Router();
 
+/** PUT /admin/:id 可更新的欄位(patchSet 白名單) */
+const SITE_CONTENT_PATCH_COLS = ["content_value", "content_value_en", "content_name", "content_type", "is_active"] as const;
+/** PUT /admin/popups/:id 可更新的欄位(patchSet 白名單) */
+const SITE_POPUP_PATCH_COLS = ["popup_title", "popup_content", "show_once", "start_date", "end_date", "is_active"] as const;
+
 // ===== 公開 API =====
 
 /**
@@ -24,15 +29,18 @@ const router: Router = express.Router();
  */
 router.get("/", async (_req: Request, res: Response): Promise<void> => {
   try {
-    const { data, error } = await supabaseAdmin
-      .from("site_content")
-      .select(
-        "content_key, content_name, content_value, content_value_en, content_type",
-      )
-      .eq("is_active", true)
-      .order("sort_order", { ascending: true });
-
-    if (error) throw error;
+    const data = await db.many<{
+      content_key: string;
+      content_name: string;
+      content_value: string;
+      content_value_en: string | null;
+      content_type: string;
+    }>(
+      `SELECT content_key, content_name, content_value, content_value_en, content_type
+         FROM site_content
+        WHERE is_active = true
+        ORDER BY sort_order ASC`,
+    );
 
     // 轉為 key-value 格式方便前端使用；有英文值時同步以 `{key}_en` 提供
     const contentMap: Record<string, string> = {};
@@ -60,19 +68,16 @@ router.get(
     try {
       const now = new Date().toISOString();
 
-      const { data, error } = await supabaseAdmin
-        .from("site_popups")
-        .select(
-          "popup_id, popup_title, popup_content, popup_title_en, popup_content_en, show_once",
-        )
-        .eq("is_active", true)
-        .or(`start_date.is.null,start_date.lte.${now}`)
-        .or(`end_date.is.null,end_date.gte.${now}`)
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      if (error) throw error;
+      const data = await db.maybeOne(
+        `SELECT popup_id, popup_title, popup_content, popup_title_en, popup_content_en, show_once
+           FROM site_popups
+          WHERE is_active = true
+            AND (start_date IS NULL OR start_date <= $1::timestamptz)
+            AND (end_date IS NULL OR end_date >= $1::timestamptz)
+          ORDER BY created_at DESC
+          LIMIT 1`,
+        [now],
+      );
 
       res.json(data || null);
     } catch (err) {
@@ -94,13 +99,8 @@ router.get(
   requireAdmin,
   async (_req: Request, res: Response): Promise<void> => {
     try {
-      const { data, error } = await supabaseAdmin
-        .from("site_content")
-        .select("*")
-        .order("sort_order", { ascending: true });
-
-      if (error) throw error;
-      res.json(data || []);
+      const data = await db.many(`SELECT * FROM site_content ORDER BY sort_order ASC`);
+      res.json(data);
     } catch (err) {
       console.error("Get all site content error:", err);
       res.status(500).json({ error: "取得網站內容失敗" });
@@ -122,11 +122,13 @@ router.put(
       const { contentValue, contentValueEn, contentName, contentType, isActive } = req.body;
 
       // 取得現況：判斷 content_type、拿 content_key 組 storage 路徑、留舊值刪檔
-      const { data: existing } = await supabaseAdmin
-        .from("site_content")
-        .select("content_type, content_key, content_value")
-        .eq("content_id", id)
-        .single();
+      // 原程式不看 error(查不到 / id 格式錯 → existing = null,照常往下走)
+      const existing = await badInputAsNull(
+        db.maybeOne<{ content_type: string; content_key: string; content_value: string }>(
+          `SELECT content_type, content_key, content_value FROM site_content WHERE content_id = $1`,
+          [id],
+        ),
+      );
 
       // 決策 content_type 後再驗 value：若本次一併改 type，以新的 type 為準
       const effectiveType =
@@ -157,14 +159,13 @@ router.put(
         });
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("site_content")
-        .update(updateData)
-        .eq("content_id", id)
-        .select()
-        .single();
-
-      if (error) throw error;
+      // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;db.one 0 列同樣 throw → 500
+      const set = patchSet(updateData, SITE_CONTENT_PATCH_COLS, 2);
+      if (!set) throw new Error("site_content 更新:沒有任何欄位");
+      const data = await db.one(
+        `UPDATE site_content SET ${set.sql} WHERE content_id = $1 RETURNING *`,
+        [id, ...set.values],
+      );
 
       if (isImageUpdate) {
         await replaceCleanup(existing?.content_value, updateData.content_value);
@@ -207,21 +208,13 @@ router.post(
         });
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("site_content")
-        .insert({
-          content_key: contentKey,
-          content_name: contentName,
-          content_value: finalValue || "",
-          content_value_en: contentValueEn || null,
-          content_type: contentType || "text",
-          sort_order: sortOrder || 0,
-          is_active: true,
-        })
-        .select()
-        .single();
-
-      if (error) throw error;
+      // content_key / content_name 沒給 → 原本 supabase-js 丟掉該鍵 → NOT NULL 無預設值 → 23502 → 500;傳 null 結果相同
+      const data = await db.one(
+        `INSERT INTO site_content (content_key, content_name, content_value, content_value_en, content_type, sort_order, is_active)
+         VALUES ($1, $2, $3, $4, $5, $6, true)
+         RETURNING *`,
+        [contentKey ?? null, contentName ?? null, finalValue || "", contentValueEn || null, contentType || "text", sortOrder || 0],
+      );
       res.json(data);
     } catch (err) {
       console.error("Create site content error:", err);
@@ -243,18 +236,12 @@ router.delete(
       const { id } = req.params;
 
       // 先拿 content_key（刪掉就查不到了）
-      const { data: existing } = await supabaseAdmin
-        .from("site_content")
-        .select("content_key")
-        .eq("content_id", id)
-        .single();
+      // 原程式不看 error(查不到 / id 格式錯 → existing = null)
+      const existing = await badInputAsNull(
+        db.maybeOne<{ content_key: string }>(`SELECT content_key FROM site_content WHERE content_id = $1`, [id]),
+      );
 
-      const { error } = await supabaseAdmin
-        .from("site_content")
-        .delete()
-        .eq("content_id", id);
-
-      if (error) throw error;
+      await db.query(`DELETE FROM site_content WHERE content_id = $1`, [id]);
 
       // 硬刪除 → 清掉 `content-images/site_{content_key}/`
       if (existing?.content_key) {
@@ -281,13 +268,8 @@ router.get(
   requireAdmin,
   async (_req: Request, res: Response): Promise<void> => {
     try {
-      const { data, error } = await supabaseAdmin
-        .from("site_popups")
-        .select("*")
-        .order("created_at", { ascending: false });
-
-      if (error) throw error;
-      res.json(data || []);
+      const data = await db.many(`SELECT * FROM site_popups ORDER BY created_at DESC`);
+      res.json(data);
     } catch (err) {
       console.error("Get all popups error:", err);
       res.status(500).json({ error: "取得彈窗失敗" });
@@ -308,20 +290,12 @@ router.post(
       const { popupTitle, popupContent, showOnce, startDate, endDate } =
         req.body;
 
-      const { data, error } = await supabaseAdmin
-        .from("site_popups")
-        .insert({
-          popup_title: popupTitle || "",
-          popup_content: popupContent || "",
-          is_active: false,
-          show_once: showOnce !== undefined ? showOnce : true,
-          start_date: startDate || null,
-          end_date: endDate || null,
-        })
-        .select()
-        .single();
-
-      if (error) throw error;
+      const data = await db.one<Record<string, unknown> & { popup_id: number; popup_content: string | null | undefined }>(
+        `INSERT INTO site_popups (popup_title, popup_content, is_active, show_once, start_date, end_date)
+         VALUES ($1, $2, false, $3, $4, $5)
+         RETURNING *`,
+        [popupTitle || "", popupContent || "", showOnce !== undefined ? showOnce : true, startDate || null, endDate || null],
+      );
 
       // 內文 HTML 若含 temp 暫存圖，搬到 `site_popup_{id}/` 正式路徑
       try {
@@ -331,10 +305,11 @@ router.post(
           html: data.popup_content as string | null,
         });
         if (html !== data.popup_content) {
-          await supabaseAdmin
-            .from("site_popups")
-            .update({ popup_content: html })
-            .eq("popup_id", data.popup_id);
+          try {
+            await db.query(`UPDATE site_popups SET popup_content = $2 WHERE popup_id = $1`, [data.popup_id, html ?? null]);
+          } catch {
+            // 原程式不看這個 update 的 error,照樣把新內文回給前端
+          }
           data.popup_content = html;
         }
       } catch (imgErr) {
@@ -385,23 +360,19 @@ router.put(
 
       // 若啟用此彈窗，先停用其他所有彈窗
       if (isActive === true) {
-        await supabaseAdmin
-          .from("site_popups")
-          .update({ is_active: false })
-          .neq("popup_id", id);
+        await db.query(`UPDATE site_popups SET is_active = false WHERE popup_id <> $1`, [id]);
         updateData.is_active = true;
       } else if (isActive === false) {
         updateData.is_active = false;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("site_popups")
-        .update(updateData)
-        .eq("popup_id", id)
-        .select()
-        .single();
-
-      if (error) throw error;
+      // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;db.one 0 列同樣 throw → 500
+      const set = patchSet(updateData, SITE_POPUP_PATCH_COLS, 2);
+      if (!set) throw new Error("site_popups 更新:沒有任何欄位");
+      const data = await db.one(
+        `UPDATE site_popups SET ${set.sql} WHERE popup_id = $1 RETURNING *`,
+        [id, ...set.values],
+      );
       res.json(data);
     } catch (err) {
       console.error("Update popup error:", err);
@@ -422,12 +393,7 @@ router.delete(
     try {
       const { id } = req.params;
 
-      const { error } = await supabaseAdmin
-        .from("site_popups")
-        .delete()
-        .eq("popup_id", id);
-
-      if (error) throw error;
+      await db.query(`DELETE FROM site_popups WHERE popup_id = $1`, [id]);
 
       // 硬刪除成功後連帶清掉 `site_popup_{id}/` 的內文圖片
       try {
