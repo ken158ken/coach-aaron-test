@@ -14,8 +14,10 @@
 
 import express, { Request, Response, Router } from "express";
 import multer from "multer";
-import { supabaseAdmin } from "../config/supabase.js";
+import { supabaseAdmin } from "../config/supabase.js"; // 只用 Storage(聊天圖)與 Realtime(broadcast),W5 / W6 另行處理
+import { badInputAsNull, db, isTooManyRows, likePattern } from "../db/index.js";
 import { authenticateToken } from "../middleware/auth.js";
+import { isAdminEmail } from "../middleware/coachAuth.js";
 import { logger } from "../utils/logger.js";
 import { createNotification } from "../utils/notifications.js";
 import { IMAGE_BUCKETS } from "../utils/imageStorage.js";
@@ -37,6 +39,26 @@ const upload = multer({
   },
 });
 
+// ===== SQL(具名常數;值一律 $n 參數)=====
+
+/** 訊息回傳欄位(送訊息 / 系統訊息 / 列表共用;Realtime payload 的鍵順序 = 這個順序) */
+const MESSAGE_COLS = `id, conversation_id, sender_id, content, image_url, message_type, expires_at, created_at`;
+
+/** 對話 metadata 欄位 */
+const CONV_COLS = `id, type, title, created_by, last_message_at, created_at`;
+
+/**
+ * 成員 + user:users!inner(user_id, name:username, display_name, email, avatar_url)(原 chat.ts:212 / :466)
+ * 多對一 !inner → EXISTS 過濾父列(§5.3);欄位改名 name:username → username AS name(§5.1)。
+ * 原本沒有 order(PostgREST 回實體順序;cand 這邊的計畫會走 (conversation_id, user_id) 唯一索引 → 依 user_id)
+ * → 加 ORDER BY cp.id 讓順序穩定(§3.5),對照案例把 participants 列為無序。
+ */
+const PARTICIPANT_USER_EMBED = `(SELECT to_jsonb(u) FROM (
+            SELECT users.user_id, users.username AS name, users.display_name, users.email, users.avatar_url
+              FROM users WHERE users.user_id = cp.user_id
+          ) u) AS "user"`;
+const PARTICIPANT_USER_EXISTS = `EXISTS (SELECT 1 FROM users WHERE users.user_id = cp.user_id)`;
+
 // ===== Helpers =====
 
 /** 確認 user 是該對話的 participant；leftAt 不為 null 代表已軟離開 */
@@ -44,12 +66,13 @@ async function ensureParticipant(
   conversationId: string,
   userId: number,
 ): Promise<{ ok: boolean; role?: "member" | "admin"; leftAt?: string | null }> {
-  const { data } = await supabaseAdmin
-    .from("chat_participants")
-    .select("role, left_at")
-    .eq("conversation_id", conversationId)
-    .eq("user_id", userId)
-    .maybeSingle();
+  // 原程式不看 error:壞 uuid(22P02)→ null → 未參與(badInputAsNull 保留這條;連線錯誤 → 500)
+  const data = await badInputAsNull(
+    db.maybeOne<{ role: string; left_at: string | null }>(
+      `SELECT role, left_at FROM chat_participants WHERE conversation_id = $1 AND user_id = $2`,
+      [conversationId, userId],
+    ),
+  );
   if (!data) return { ok: false };
   return {
     ok: true,
@@ -65,19 +88,14 @@ async function insertSystemMessage(
   content: string,
 ): Promise<void> {
   try {
-    const { data: msg } = await supabaseAdmin
-      .from("chat_messages")
-      .insert({
-        conversation_id: conversationId,
-        sender_id: actorUserId,
-        content,
-        message_type: "system",
-      })
-      .select(
-        "id, conversation_id, sender_id, content, image_url, message_type, expires_at, created_at",
-      )
-      .single();
-    if (msg) void broadcast(conversationId, "new_message", msg);
+    // 原程式不看 error(失敗 = 不廣播);新程式 throw → 下面 catch 記 warn,同樣不阻擋主流程
+    const msg = await db.one<Record<string, unknown>>(
+      `INSERT INTO chat_messages (conversation_id, sender_id, content, message_type)
+       VALUES ($1, $2, $3, 'system')
+       RETURNING ${MESSAGE_COLS}`,
+      [conversationId, actorUserId, content],
+    );
+    void broadcast(conversationId, "new_message", msg);
   } catch (err) {
     logger.warn("插入系統訊息失敗（不阻擋主流程）", {
       error: (err as Error)?.message,
@@ -88,20 +106,28 @@ async function insertSystemMessage(
 
 /** 取一個 user 的顯示名稱（給系統訊息用） */
 async function getUserDisplayName(userId: number): Promise<string> {
-  const { data } = await supabaseAdmin
-    .from("users")
-    .select("user_id, username, display_name, email")
-    .eq("user_id", userId)
-    .maybeSingle();
+  // 原程式兩條查詢都不看 error(失敗 = 查不到 → 退回預設名稱);保留同樣的降級(規範 §4.2 ①)
+  let data: { user_id: number; username: string | null; display_name: string | null; email: string | null } | null = null;
+  try {
+    data = await db.maybeOne(
+      `SELECT user_id, username, display_name, email FROM users WHERE user_id = $1`,
+      [userId],
+    );
+  } catch {
+    data = null;
+  }
   if (!data) return `用戶#${userId}`;
   // 若是 admin，優先用 admin_whitelist.display_name
   if (data.email) {
-    const { data: wl } = await supabaseAdmin
-      .from("admin_whitelist")
-      .select("display_name")
-      .eq("email", data.email)
-      .eq("is_active", true)
-      .maybeSingle();
+    let wl: { display_name: string | null } | null = null;
+    try {
+      wl = await db.maybeOne(
+        `SELECT display_name FROM admin_whitelist WHERE email = $1 AND is_active = true`,
+        [data.email],
+      );
+    } catch {
+      wl = null;
+    }
     if (wl?.display_name) return wl.display_name;
   }
   return (
@@ -109,16 +135,8 @@ async function getUserDisplayName(userId: number): Promise<string> {
   );
 }
 
-/** 取目前 user 是否為 admin（會員 vs 白名單） */
-async function isAdminEmail(email: string): Promise<boolean> {
-  const { data } = await supabaseAdmin
-    .from("admin_whitelist")
-    .select("email")
-    .eq("email", email)
-    .eq("is_active", true)
-    .maybeSingle();
-  return !!data;
-}
+// 取目前 user 是否為 admin（會員 vs 白名單）:原本檔內有一份同 SQL 的 isAdminEmail(不看 error → false),
+// 改用 middleware/coachAuth.ts 已改寫的同名函式(同一條 SQL、任何錯誤 → false,語意相同)
 
 /** 廣播 Realtime 事件 */
 async function broadcast(
@@ -152,13 +170,18 @@ async function enrichUsersWithAdminName(
 ): Promise<(RawUser & { admin_display_name: string | null })[]> {
   const emails = users.map((u) => u.email).filter(Boolean) as string[];
   if (!emails.length) return users.map((u) => ({ ...u, admin_display_name: null }));
-  const { data: admins } = await supabaseAdmin
-    .from("admin_whitelist")
-    .select("email, display_name")
-    .in("email", emails)
-    .eq("is_active", true);
+  // 原程式不看 error(失敗 = 沒有 admin 名稱);保留同樣的降級(規範 §4.2 ①)
+  let admins: Array<{ email: string | null; display_name: string | null }> = [];
+  try {
+    admins = await db.many(
+      `SELECT email, display_name FROM admin_whitelist WHERE email = ANY($1::text[]) AND is_active = true`,
+      [emails],
+    );
+  } catch {
+    admins = [];
+  }
   const map = new Map<string, string>();
-  (admins || []).forEach((a) => {
+  admins.forEach((a) => {
     if (a.email && a.display_name) map.set(a.email, a.display_name);
   });
   // 剝除 email 後才回傳給前端：DM 只需 user_id + 顯示名，不外洩信箱
@@ -184,57 +207,70 @@ router.get(
       const userId = Number(req.user?.userId);
 
       // 找出我有參與的對話 IDs（包含已 left_at 的，讓前端能看舊訊息 + 顯示「已離開」標籤）
-      const { data: parts, error: pErr } = await supabaseAdmin
-        .from("chat_participants")
-        .select("conversation_id, last_read_at, left_at")
-        .eq("user_id", userId);
-      if (pErr) throw pErr;
+      const parts = await db.many<{ conversation_id: string; last_read_at: string; left_at: string | null }>(
+        `SELECT conversation_id, last_read_at, left_at FROM chat_participants WHERE user_id = $1`,
+        [userId],
+      );
 
-      const convIds = (parts || []).map((p) => p.conversation_id);
+      const convIds = parts.map((p) => p.conversation_id);
       if (convIds.length === 0) {
         res.json([]);
         return;
       }
       const myLeftAtByConv = new Map<string, string | null>();
-      (parts || []).forEach((p) =>
+      parts.forEach((p) =>
         myLeftAtByConv.set(p.conversation_id, p.left_at),
       );
 
       // 對話 metadata
-      const { data: convs, error: cErr } = await supabaseAdmin
-        .from("chat_conversations")
-        .select("id, type, title, created_by, last_message_at, created_at")
-        .in("id", convIds)
-        .order("last_message_at", { ascending: false });
-      if (cErr) throw cErr;
+      const convs = await db.many<{ id: string; [k: string]: unknown }>(
+        `SELECT ${CONV_COLS} FROM chat_conversations WHERE id = ANY($1::uuid[]) ORDER BY last_message_at DESC`,
+        [convIds],
+      );
 
       // 所有相關 participant + user info（只列「目前還在群組」的成員作為主清單）
-      const { data: allParts } = await supabaseAdmin
-        .from("chat_participants")
-        .select(
-          "conversation_id, user_id, role, left_at, user:users!inner(user_id, name:username, display_name, email, avatar_url)",
-        )
-        .in("conversation_id", convIds)
-        .is("left_at", null);
+      // 原 chat.ts:212。原程式不看 error(失敗 = 沒有成員);改成讓錯誤往外丟 → 500(規範 §4.2 ②)
+      const allParts = await db.many(
+        `SELECT cp.conversation_id, cp.user_id, cp.role, cp.left_at,
+                ${PARTICIPANT_USER_EMBED}
+           FROM chat_participants cp
+          WHERE cp.conversation_id = ANY($1::uuid[])
+            AND cp.left_at IS NULL
+            AND ${PARTICIPANT_USER_EXISTS}
+          ORDER BY cp.id`,
+        [convIds],
+      );
 
       // 各對話最後一則訊息（preview）— 已離開的人只看 left_at 之前的
-      const { data: lastMsgs } = await supabaseAdmin
-        .from("chat_messages")
-        .select(
-          "id, conversation_id, sender_id, content, image_url, message_type, created_at",
-        )
-        .in("conversation_id", convIds)
-        .order("created_at", { ascending: false });
+      // 原程式不看 error → 改成丟錯 500(§4.2 ②)。
+      // LIMIT 1000:保留 PostgREST 預設上限(§3.6,chat_messages 會一直長)。註:這表示「其他對話較新的訊息
+      // 超過 1000 則」時,較舊對話的 last_message 會是 null —— 既有行為,照抄(見 G1 回報)
+      const lastMsgs = await db.many<{
+        id: number;
+        conversation_id: string;
+        sender_id: number;
+        content: string | null;
+        image_url: string | null;
+        message_type: string | null;
+        created_at: string;
+      }>(
+        `SELECT id, conversation_id, sender_id, content, image_url, message_type, created_at
+           FROM chat_messages
+          WHERE conversation_id = ANY($1::uuid[])
+          ORDER BY created_at DESC
+          LIMIT 1000`,
+        [convIds],
+      );
 
-      type LastMsgRow = NonNullable<typeof lastMsgs>[number];
+      type LastMsgRow = (typeof lastMsgs)[number];
       const lastByConv = new Map<string, LastMsgRow>();
-      (lastMsgs || []).forEach((m) => {
+      lastMsgs.forEach((m) => {
         if (!lastByConv.has(m.conversation_id)) lastByConv.set(m.conversation_id, m);
       });
 
       // 未讀計算
       const lastReadByConv = new Map<string, string>();
-      (parts || []).forEach((p) =>
+      parts.forEach((p) =>
         lastReadByConv.set(p.conversation_id, p.last_read_at),
       );
 
@@ -244,12 +280,16 @@ router.get(
           if (myLeftAtByConv.get(cid)) return [cid, 0] as const;
           const lastRead = lastReadByConv.get(cid);
           if (!lastRead) return [cid, 0] as const;
-          const { count } = await supabaseAdmin
-            .from("chat_messages")
-            .select("*", { count: "exact", head: true })
-            .eq("conversation_id", cid)
-            .gt("created_at", lastRead)
-            .neq("sender_id", userId);
+          // 原程式不看 error(失敗 → count = null → 0);保留同樣的降級(§4.2 ①)
+          let count = 0;
+          try {
+            count = await db.count(
+              `SELECT count(*) FROM chat_messages WHERE conversation_id = $1 AND created_at > $2 AND sender_id <> $3`,
+              [cid, lastRead, userId],
+            );
+          } catch {
+            count = 0;
+          }
           return [cid, count || 0] as const;
         }),
       );
@@ -257,7 +297,7 @@ router.get(
 
       // 整理 participant 並 enrich admin display_name
       const partsByConv = new Map<string, RawUser[]>();
-      (allParts || []).forEach((p: unknown) => {
+      allParts.forEach((p: unknown) => {
         const row = p as {
           conversation_id: string;
           user: RawUser | RawUser[];
@@ -273,7 +313,7 @@ router.get(
       const enriched = await enrichUsersWithAdminName(allUsers);
       const enrichedById = new Map(enriched.map((u) => [u.user_id, u]));
 
-      const result = (convs || []).map((c) => {
+      const result = convs.map((c) => {
         const participants = (partsByConv.get(c.id) || []).map(
           (u) => enrichedById.get(u.user_id) || u,
         );
@@ -325,27 +365,37 @@ router.post(
       }
 
       // 找看看是否已存在 DM
-      const { data: mine } = await supabaseAdmin
-        .from("chat_participants")
-        .select("conversation_id")
-        .eq("user_id", userId);
-      const myConvIds = (mine || []).map((p) => p.conversation_id);
+      // 原程式不看 error → 改成丟錯 500(§4.2 ②;userId 來自 JWT,只有連線類錯誤)
+      const mine = await db.many<{ conversation_id: string }>(
+        `SELECT conversation_id FROM chat_participants WHERE user_id = $1`,
+        [userId],
+      );
+      const myConvIds = mine.map((p) => p.conversation_id);
 
       if (myConvIds.length > 0) {
-        const { data: shared } = await supabaseAdmin
-          .from("chat_participants")
-          .select("conversation_id")
-          .eq("user_id", Number(partnerId))
-          .in("conversation_id", myConvIds);
+        // 原程式不看 error:partnerId 不是數字(NaN → 22P02)→ 當作沒有共同對話 → 繼續往下建 DM
+        // (之後插成員才 500,且留下一個沒有成員的對話 —— 既有行為,照抄;badInputAsNull 保留這條路徑)
+        const shared =
+          (await badInputAsNull(
+            db.many<{ conversation_id: string }>(
+              `SELECT conversation_id FROM chat_participants WHERE user_id = $1 AND conversation_id = ANY($2::uuid[])`,
+              [Number(partnerId), myConvIds],
+            ),
+          )) ?? [];
 
-        const sharedIds = (shared || []).map((p) => p.conversation_id);
+        const sharedIds = shared.map((p) => p.conversation_id);
         if (sharedIds.length > 0) {
-          const { data: dmConv } = await supabaseAdmin
-            .from("chat_conversations")
-            .select("id, type, title, created_by, last_message_at, created_at")
-            .in("id", sharedIds)
-            .eq("type", "dm")
-            .maybeSingle();
+          // 原程式 maybeSingle 不看 error:同一對人有多個 DM → PGRST116 → null → 再建一個新的(既有行為,照抄)
+          let dmConv: Record<string, unknown> | null = null;
+          try {
+            dmConv = await db.maybeOne(
+              `SELECT ${CONV_COLS} FROM chat_conversations WHERE id = ANY($1::uuid[]) AND type = 'dm'`,
+              [sharedIds],
+            );
+          } catch (e) {
+            if (!isTooManyRows(e)) throw e;
+            dmConv = null;
+          }
           if (dmConv) {
             res.json({ ...dmConv, _existing: true });
             return;
@@ -354,24 +404,23 @@ router.post(
       }
 
       // 建立新 DM
-      const { data: conv, error: cErr } = await supabaseAdmin
-        .from("chat_conversations")
-        .insert({ type: "dm", created_by: userId })
-        .select()
-        .single();
-      if (cErr) throw cErr;
+      // 原程式沒有交易(對話建好、插成員失敗 → 留下空對話);照抄,不改成 db.tx(見 G1 回報)
+      const conv = await db.one<{ id: string }>(
+        `INSERT INTO chat_conversations (type, created_by) VALUES ('dm', $1) RETURNING *`,
+        [userId],
+      );
 
-      const { error: pErr } = await supabaseAdmin
-        .from("chat_participants")
-        .insert([
-          { conversation_id: conv.id, user_id: userId, role: "member" },
-          {
-            conversation_id: conv.id,
-            user_id: Number(partnerId),
-            role: "member",
-          },
-        ]);
-      if (pErr) throw pErr;
+      // 陣列 insert:json_populate_recordset(§6.1;NaN 經 JSON 變 null → 23502,與舊行為相同)
+      await db.query(
+        `INSERT INTO chat_participants (conversation_id, user_id, role)
+         SELECT conversation_id, user_id, role FROM json_populate_recordset(null::chat_participants, $1::json)`,
+        [
+          db.json([
+            { conversation_id: conv.id, user_id: userId, role: "member" },
+            { conversation_id: conv.id, user_id: Number(partnerId), role: "member" },
+          ]),
+        ],
+      );
 
       res.json(conv);
     } catch (err) {
@@ -399,12 +448,10 @@ router.post(
         return;
       }
 
-      const { data: conv, error: cErr } = await supabaseAdmin
-        .from("chat_conversations")
-        .insert({ type: "group", title, created_by: userId })
-        .select()
-        .single();
-      if (cErr) throw cErr;
+      const conv = await db.one<{ id: string }>(
+        `INSERT INTO chat_conversations (type, title, created_by) VALUES ('group', $1, $2) RETURNING *`,
+        [title, userId],
+      );
 
       const uniqueIds = Array.from(
         new Set([userId, ...memberIds.map((x) => Number(x))]),
@@ -414,10 +461,11 @@ router.post(
         user_id: uid,
         role: uid === userId ? "admin" : "member",
       }));
-      const { error: pErr } = await supabaseAdmin
-        .from("chat_participants")
-        .insert(rows);
-      if (pErr) throw pErr;
+      await db.query(
+        `INSERT INTO chat_participants (conversation_id, user_id, role)
+         SELECT conversation_id, user_id, role FROM json_populate_recordset(null::chat_participants, $1::json)`,
+        [db.json(rows)],
+      );
 
       res.json(conv);
     } catch (err) {
@@ -441,34 +489,34 @@ router.get(
         return;
       }
 
-      const { data: conv } = await supabaseAdmin
-        .from("chat_conversations")
-        .select("id, type, title, created_by, last_message_at, created_at")
-        .eq("id", id)
-        .maybeSingle();
+      const conv = await badInputAsNull(
+        db.maybeOne<Record<string, unknown>>(`SELECT ${CONV_COLS} FROM chat_conversations WHERE id = $1`, [id]),
+      );
       if (!conv) {
         res.status(404).json({ error: "對話不存在" });
         return;
       }
 
       // 我自己的 left_at（用於前端顯示「已離開」橫幅 + 鎖輸入框）
-      const { data: meRow } = await supabaseAdmin
-        .from("chat_participants")
-        .select("left_at")
-        .eq("conversation_id", id)
-        .eq("user_id", userId)
-        .maybeSingle();
+      // 原程式這條與下一條都不看 error → 改成丟錯 500(§4.2 ②;id 已由 ensureParticipant 驗過)
+      const meRow = await db.maybeOne<{ left_at: string | null }>(
+        `SELECT left_at FROM chat_participants WHERE conversation_id = $1 AND user_id = $2`,
+        [id, userId],
+      );
 
-      // 只列目前還在群組的成員（left_at IS NULL）
-      const { data: parts } = await supabaseAdmin
-        .from("chat_participants")
-        .select(
-          "user_id, role, joined_at, left_at, user:users!inner(user_id, name:username, display_name, email, avatar_url)",
-        )
-        .eq("conversation_id", id)
-        .is("left_at", null);
+      // 只列目前還在群組的成員（left_at IS NULL）(原 chat.ts:466)
+      const parts = await db.many(
+        `SELECT cp.user_id, cp.role, cp.joined_at, cp.left_at,
+                ${PARTICIPANT_USER_EMBED}
+           FROM chat_participants cp
+          WHERE cp.conversation_id = $1
+            AND cp.left_at IS NULL
+            AND ${PARTICIPANT_USER_EXISTS}
+          ORDER BY cp.id`,
+        [id],
+      );
 
-      const users: RawUser[] = (parts || [])
+      const users: RawUser[] = parts
         .map((p: unknown) => {
           const row = p as { user: RawUser | RawUser[] };
           return Array.isArray(row.user) ? row.user[0] : row.user;
@@ -480,7 +528,7 @@ router.get(
       res.json({
         ...conv,
         my_left_at: meRow?.left_at || null,
-        participants: (parts || []).map((p: unknown) => {
+        participants: parts.map((p: unknown) => {
           const row = p as {
             user_id: number;
             role: string;
@@ -530,22 +578,19 @@ router.get(
       const before = String(req.query.before || "");
       const limit = Math.min(Number(req.query.limit) || 50, 100);
 
-      let q = supabaseAdmin
-        .from("chat_messages")
-        .select(
-          "id, conversation_id, sender_id, content, image_url, message_type, expires_at, created_at",
-        )
-        .eq("conversation_id", id)
-        .order("created_at", { ascending: false })
-        .limit(limit);
-      if (before) q = q.lt("created_at", before);
-      // 已離開的成員只能看離開前的訊息
-      if (leftAt) q = q.lte("created_at", leftAt);
-
-      const { data, error } = await q;
-      if (error) throw error;
+      // 條件式 lt / lte → 可為 NULL 的參數(§7.1);已離開的成員只能看離開前的訊息
+      const data = await db.many(
+        `SELECT ${MESSAGE_COLS}
+           FROM chat_messages
+          WHERE conversation_id = $1
+            AND ($2::timestamptz IS NULL OR created_at < $2)
+            AND ($3::timestamptz IS NULL OR created_at <= $3)
+          ORDER BY created_at DESC
+          LIMIT $4`,
+        [id, before || null, leftAt || null, limit],
+      );
       // 反轉成正向時間順序給前端用
-      res.json((data || []).reverse());
+      res.json(data.reverse());
     } catch (err) {
       logger.error("取得訊息失敗", err as Error);
       res.status(500).json({ error: "取得訊息失敗" });
@@ -605,20 +650,12 @@ router.post(
         imageUrl = pub.publicUrl;
       }
 
-      const { data: msg, error: insErr } = await supabaseAdmin
-        .from("chat_messages")
-        .insert({
-          conversation_id: id,
-          sender_id: userId,
-          content,
-          image_url: imageUrl,
-          image_path: imagePath,
-        })
-        .select(
-          "id, conversation_id, sender_id, content, image_url, message_type, expires_at, created_at",
-        )
-        .single();
-      if (insErr) throw insErr;
+      const msg = await db.one<{ id: number; content: string; image_url: string | null; message_type?: string }>(
+        `INSERT INTO chat_messages (conversation_id, sender_id, content, image_url, image_path)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING ${MESSAGE_COLS}`,
+        [id, userId, content, imageUrl, imagePath],
+      );
 
       // 廣播
       void broadcast(id, "new_message", msg);
@@ -653,23 +690,21 @@ async function notifyConversationRecipients(
   if (msg.message_type === "system") return;
 
   // 取對話資料
-  const { data: conv } = await supabaseAdmin
-    .from("chat_conversations")
-    .select("id, type, title")
-    .eq("id", conversationId)
-    .maybeSingle();
+  // 原程式不看 error(失敗 = 不通知);新程式 throw → 呼叫端 .catch 記 warn,同樣不通知
+  const conv = await db.maybeOne<{ id: string; type: string; title: string }>(
+    `SELECT id, type, title FROM chat_conversations WHERE id = $1`,
+    [conversationId],
+  );
   if (!conv) return;
 
   // 寄件人顯示名稱
   const senderName = await getUserDisplayName(senderId);
 
   // active recipients（排除寄件人）
-  const { data: recipients } = await supabaseAdmin
-    .from("chat_participants")
-    .select("user_id")
-    .eq("conversation_id", conversationId)
-    .is("left_at", null)
-    .neq("user_id", senderId);
+  const recipients = await db.many<{ user_id: number }>(
+    `SELECT user_id FROM chat_participants WHERE conversation_id = $1 AND left_at IS NULL AND user_id <> $2`,
+    [conversationId, senderId],
+  );
 
   const preview =
     msg.content?.trim() ||
@@ -681,7 +716,7 @@ async function notifyConversationRecipients(
 
   // 並行發
   await Promise.all(
-    (recipients || []).map((r) =>
+    recipients.map((r) =>
       createNotification({
         userId: r.user_id,
         type: "chat_message",
@@ -706,12 +741,10 @@ router.post(
     try {
       const userId = Number(req.user?.userId);
       const id = String(req.params.id || "");
-      const { error } = await supabaseAdmin
-        .from("chat_participants")
-        .update({ last_read_at: new Date().toISOString() })
-        .eq("conversation_id", id)
-        .eq("user_id", userId);
-      if (error) throw error;
+      await db.query(
+        `UPDATE chat_participants SET last_read_at = $3 WHERE conversation_id = $1 AND user_id = $2`,
+        [id, userId, new Date().toISOString()],
+      );
       res.json({ success: true });
     } catch (err) {
       logger.error("標記已讀失敗", err as Error);
@@ -744,11 +777,10 @@ router.post(
       }
 
       // 確認此對話是 group
-      const { data: conv } = await supabaseAdmin
-        .from("chat_conversations")
-        .select("type")
-        .eq("id", id)
-        .maybeSingle();
+      // 原程式不看 error:壞 uuid → null → 400(badInputAsNull 保留)
+      const conv = await badInputAsNull(
+        db.maybeOne<{ type: string }>(`SELECT type FROM chat_conversations WHERE id = $1`, [id]),
+      );
       if (!conv || conv.type !== "group") {
         res.status(400).json({ error: "僅群組可加成員" });
         return;
@@ -769,17 +801,23 @@ router.post(
         left_at: null,
         last_read_at: new Date().toISOString(),
       }));
-      const { error } = await supabaseAdmin
-        .from("chat_participants")
-        .upsert(rows, { onConflict: "conversation_id,user_id" });
-      if (error) throw error;
+      // 陣列 upsert(§6.3 + §6.1):DO UPDATE SET = 原物件給的每一欄 = EXCLUDED.欄
+      await db.query(
+        `INSERT INTO chat_participants (conversation_id, user_id, role, left_at, last_read_at)
+         SELECT conversation_id, user_id, role, left_at, last_read_at
+           FROM json_populate_recordset(null::chat_participants, $1::json)
+         ON CONFLICT (conversation_id, user_id) DO UPDATE
+           SET conversation_id = EXCLUDED.conversation_id, user_id = EXCLUDED.user_id, role = EXCLUDED.role,
+               left_at = EXCLUDED.left_at, last_read_at = EXCLUDED.last_read_at`,
+        [db.json(rows)],
+      );
 
       // 系統訊息（每個被加的人各一則）+ 通知被加進群組的人
-      const { data: convForNotif } = await supabaseAdmin
-        .from("chat_conversations")
-        .select("title")
-        .eq("id", id)
-        .maybeSingle();
+      // 原程式不看 error(失敗 → 標題退回「群組」)→ 改成丟錯 500(§4.2 ②;id 已驗過)
+      const convForNotif = await db.maybeOne<{ title: string }>(
+        `SELECT title FROM chat_conversations WHERE id = $1`,
+        [id],
+      );
       const groupTitle = convForNotif?.title || "群組";
       const inviterName = await getUserDisplayName(userId);
 
@@ -830,13 +868,12 @@ router.delete(
       // 軟刪除：set left_at = NOW() 而非真的 DELETE，讓被踢的人仍能讀
       // 離開前的訊息（前端 + GET /messages 會用 left_at 過濾）
       const now = new Date().toISOString();
-      const { error } = await supabaseAdmin
-        .from("chat_participants")
-        .update({ left_at: now })
-        .eq("conversation_id", id)
-        .eq("user_id", targetId)
-        .is("left_at", null); // 已離開的不重複處理
-      if (error) throw error;
+      await db.query(
+        `UPDATE chat_participants SET left_at = $3
+          WHERE conversation_id = $1 AND user_id = $2
+            AND left_at IS NULL`, // 已離開的不重複處理
+        [id, targetId, now],
+      );
 
       // 系統訊息
       const targetName = await getUserDisplayName(targetId);
@@ -847,11 +884,10 @@ router.delete(
 
       // 通知被移除的人（自己離開不通知）
       if (!isSelf) {
-        const { data: convForNotif } = await supabaseAdmin
-          .from("chat_conversations")
-          .select("title")
-          .eq("id", id)
-          .maybeSingle();
+        const convForNotif = await db.maybeOne<{ title: string }>(
+          `SELECT title FROM chat_conversations WHERE id = $1`,
+          [id],
+        );
         const groupTitle = convForNotif?.title || "群組";
         void createNotification({
           userId: targetId,
@@ -887,22 +923,23 @@ router.get(
     try {
       const me = Number(req.user?.userId);
       const q = String(req.query.q || "").trim();
-      let query = supabaseAdmin
-        .from("users")
-        .select("user_id, name:username, display_name, email, avatar_url")
-        .neq("user_id", me)
-        .limit(20);
-      if (q) {
-        // 只用 username / display_name 比對；刻意不開放 email 部分比對，
-        // 避免任何登入者用 email ILIKE 確認/收割全站使用者信箱
-        const safe = q.replace(/[%_,()]/g, "");
-        query = query.or(
-          `username.ilike.%${safe}%,display_name.ilike.%${safe}%`,
-        );
-      }
-      const { data, error } = await query;
-      if (error) throw error;
-      const enriched = await enrichUsersWithAdminName((data || []) as RawUser[]);
+      // 只用 username / display_name 比對；刻意不開放 email 部分比對，
+      // 避免任何登入者用 email ILIKE 確認/收割全站使用者信箱
+      // 原本 .or("username.ilike.%s%,display_name.ilike.%s%"):改成參數化 ILIKE(KD-02:`*` 不再是萬用字元)
+      const safe = q.replace(/[%_,()]/g, "");
+      const pattern = q ? likePattern(safe) : null;
+      // 原本沒有 order(.limit(20) 取實體順序的前 20 筆,順序 / 取哪 20 筆都未定義)→ 加 ORDER BY user_id 讓結果穩定
+      // (§3.5;對照案例列為無序)
+      const data = await db.many<RawUser>(
+        `SELECT user_id, username AS name, display_name, email, avatar_url
+           FROM users
+          WHERE user_id <> $1
+            AND ($2::text IS NULL OR username ILIKE $2 OR display_name ILIKE $2)
+          ORDER BY user_id
+          LIMIT 20`,
+        [me, pattern],
+      );
+      const enriched = await enrichUsersWithAdminName(data);
       res.json(enriched);
     } catch (err) {
       const e = err as { message?: string; details?: string; hint?: string; code?: string };
@@ -923,26 +960,27 @@ router.get(
   authenticateToken,
   async (_req: Request, res: Response): Promise<void> => {
     try {
-      const { data: whitelist } = await supabaseAdmin
-        .from("admin_whitelist")
-        .select("email, display_name, note")
-        .eq("is_active", true);
-      const emails = (whitelist || []).map((w) => w.email).filter(Boolean) as string[];
+      // 原程式這條與下一條都不看 error → 改成丟錯 500(§4.2 ②)
+      const whitelist = await db.many<{ email: string | null; display_name: string | null; note: string | null }>(
+        `SELECT email, display_name, note FROM admin_whitelist WHERE is_active = true`,
+      );
+      const emails = whitelist.map((w) => w.email).filter(Boolean) as string[];
       if (emails.length === 0) {
         res.json([]);
         return;
       }
-      const { data: users } = await supabaseAdmin
-        .from("users")
-        .select("user_id, name:username, display_name, email, avatar_url")
-        .in("email", emails);
+      const users = await db.many<{ email: string | null; [k: string]: unknown }>(
+        // 原本沒有 order(實體順序)→ 加 ORDER BY user_id(§3.5;對照案例列為無序)
+        `SELECT user_id, username AS name, display_name, email, avatar_url FROM users WHERE email = ANY($1::text[]) ORDER BY user_id`,
+        [emails],
+      );
 
       const wlMap = new Map<string, { display_name: string | null; note: string | null }>();
-      (whitelist || []).forEach((w) => {
+      whitelist.forEach((w) => {
         if (w.email) wlMap.set(w.email, { display_name: w.display_name, note: w.note });
       });
 
-      const result = (users || []).map((u) => {
+      const result = users.map((u) => {
         const wl = u.email ? wlMap.get(u.email) : null;
         return {
           ...u,

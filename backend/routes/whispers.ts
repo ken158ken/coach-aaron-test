@@ -18,7 +18,7 @@
 
 import crypto from "crypto";
 import express, { Request, Response, Router } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db } from "../db/index.js";
 import { authenticateToken, requireAdmin } from "../middleware/auth.js";
 import { createRateLimiter } from "../middleware/rateLimiter.js";
 import { logger } from "../utils/logger.js";
@@ -107,14 +107,10 @@ router.post("/", whisperLimiter, async (req: Request, res: Response): Promise<vo
       "unknown";
     const ipHash = crypto.createHash("sha256").update(rawIp).digest("hex");
 
-    const { error: dbErr } = await supabaseAdmin.from("whispers").insert({
-      name: cleanName,
-      contact: cleanContact,
-      message: cleanMessage,
-      ip_hash: ipHash,
-    });
-
-    if (dbErr) throw dbErr;
+    await db.query(
+      `INSERT INTO whispers (name, contact, message, ip_hash) VALUES ($1, $2, $3, $4)`,
+      [cleanName, cleanContact, cleanMessage, ipHash],
+    );
 
     logger.info("悄悄話已收到", { ipHash });
     res.json({ ok: true, message: "悄悄話已送出，謝謝你！" });
@@ -134,14 +130,16 @@ router.get(
   requireAdmin,
   async (_req: Request, res: Response): Promise<void> => {
     try {
-      const { data, error } = await supabaseAdmin
-        .from("whispers")
-        .select("whisper_id, name, contact, message, created_at, expires_at")
-        .gt("expires_at", new Date().toISOString())
-        .order("created_at", { ascending: false });
-
-      if (error) throw error;
-      res.json(data || []);
+      // LIMIT 1000:保留 PostgREST 預設上限(規範 §3.6,whispers 會一直長)
+      const rows = await db.many(
+        `SELECT whisper_id, name, contact, message, created_at, expires_at
+           FROM whispers
+          WHERE expires_at > $1
+          ORDER BY created_at DESC
+          LIMIT 1000`,
+        [new Date().toISOString()],
+      );
+      res.json(rows);
     } catch (err) {
       logger.error("取得悄悄話失敗", err as Error);
       res.status(500).json({ error: "取得悄悄話失敗" });

@@ -6,10 +6,15 @@
  */
 
 import express, { Request, Response, Router } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db, patchSet } from "../db/index.js";
 import { authenticateToken, requireAdmin } from "../middleware/auth.js";
 
 const router: Router = express.Router();
+
+/** PUT 可更新的欄位(patchSet 白名單) */
+const PODCAST_PATCH_COLS = [
+  "title", "description", "full_description", "duration", "episode_date", "category", "sort_order", "is_active",
+] as const;
 
 const VALID_CATEGORIES = ["training", "nutrition", "mindset"] as const;
 type EpisodeCategory = (typeof VALID_CATEGORIES)[number];
@@ -26,16 +31,13 @@ const isValidCategory = (v: unknown): v is EpisodeCategory =>
  */
 router.get("/", async (_req: Request, res: Response): Promise<void> => {
   try {
-    const { data, error } = await supabaseAdmin
-      .from("podcast_episodes")
-      .select(
-        "id, title, description, full_description, duration, episode_date, category, sort_order",
-      )
-      .eq("is_active", true)
-      .order("sort_order", { ascending: true });
-
-    if (error) throw error;
-    res.json(data || []);
+    const rows = await db.many(
+      `SELECT id, title, description, full_description, duration, episode_date, category, sort_order
+         FROM podcast_episodes
+        WHERE is_active = true
+        ORDER BY sort_order ASC`,
+    );
+    res.json(rows);
   } catch (err) {
     console.error("Get podcast episodes error:", err);
     res.status(500).json({ error: "取得 Podcast 單集失敗" });
@@ -56,13 +58,8 @@ router.get(
   requireAdmin,
   async (_req: Request, res: Response): Promise<void> => {
     try {
-      const { data, error } = await supabaseAdmin
-        .from("podcast_episodes")
-        .select("*")
-        .order("sort_order", { ascending: true });
-
-      if (error) throw error;
-      res.json(data || []);
+      const rows = await db.many(`SELECT * FROM podcast_episodes ORDER BY sort_order ASC`);
+      res.json(rows);
     } catch (err) {
       console.error("Get all podcast episodes error:", err);
       res.status(500).json({ error: "取得 Podcast 單集失敗" });
@@ -101,22 +98,21 @@ router.post(
         return;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("podcast_episodes")
-        .insert({
-          title: title.trim(),
-          description: description || "",
-          full_description: fullDescription || "",
-          duration: duration || "",
-          episode_date: episodeDate || "",
-          category: category || "training",
-          sort_order: sortOrder ?? 0,
-          is_active: true,
-        })
-        .select()
-        .single();
-
-      if (error) throw error;
+      const data = await db.one(
+        `INSERT INTO podcast_episodes
+           (title, description, full_description, duration, episode_date, category, sort_order, is_active)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, true)
+         RETURNING *`,
+        [
+          title.trim(),
+          description || "",
+          fullDescription || "",
+          duration || "",
+          episodeDate || "",
+          category || "training",
+          sortOrder ?? 0,
+        ],
+      );
       res.json(data);
     } catch (err) {
       console.error("Create podcast episode error:", err);
@@ -165,14 +161,13 @@ router.put(
       if (sortOrder !== undefined) updateData.sort_order = sortOrder;
       if (isActive !== undefined) updateData.is_active = isActive;
 
-      const { data, error } = await supabaseAdmin
-        .from("podcast_episodes")
-        .update(updateData)
-        .eq("id", id)
-        .select()
-        .single();
-
-      if (error) throw error;
+      // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;這裡同樣走到 catch → 500
+      const set = patchSet(updateData, PODCAST_PATCH_COLS, 2);
+      if (!set) throw new Error("更新 Podcast 單集:沒有任何欄位");
+      const data = await db.one(
+        `UPDATE podcast_episodes SET ${set.sql} WHERE id = $1 RETURNING *`,
+        [id, ...set.values],
+      );
       res.json(data);
     } catch (err) {
       console.error("Update podcast episode error:", err);
@@ -192,12 +187,7 @@ router.delete(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const { id } = req.params;
-      const { error } = await supabaseAdmin
-        .from("podcast_episodes")
-        .delete()
-        .eq("id", id);
-
-      if (error) throw error;
+      await db.query(`DELETE FROM podcast_episodes WHERE id = $1`, [id]);
       res.json({ success: true });
     } catch (err) {
       console.error("Delete podcast episode error:", err);
