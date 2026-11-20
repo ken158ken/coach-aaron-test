@@ -30,7 +30,8 @@
 
 import express, { Request, Response, Router } from "express";
 import multer from "multer";
-import { supabaseAdmin } from "../config/supabase.js";
+import { supabaseAdmin } from "../config/supabase.js"; // 只剩 Storage(私有 bucket)用;資料庫一律走 db
+import { db, likePattern, rangeToLimit } from "../db/index.js";
 import { authenticateToken, requireAdmin } from "../middleware/auth.js";
 import { createRateLimiter } from "../middleware/rateLimiter.js";
 import { sanitizeSearchQuery } from "../utils/sanitizer.js";
@@ -53,6 +54,12 @@ type ThreadStatus = (typeof THREAD_STATUSES)[number];
 
 /** 作者角色白名單 */
 type AuthorRole = "developer" | "coach";
+
+// ===== SQL(具名常數;值一律 $n 參數)=====
+
+/** 管理列表(GET /admin)與它的 count 共用同一組 WHERE:$1 = status(null = 不篩)、$2 = 標題 ilike 樣式(null = 不搜) */
+const THREADS_LIST_WHERE = `($1::text IS NULL OR status = $1)
+  AND ($2::text IS NULL OR title ILIKE $2)`;
 
 const TITLE_MAX = 200;
 const CONTENT_MAX = 5000;
@@ -84,13 +91,16 @@ const feedbackWriteLimiter = createRateLimiter(
 /** 目前 user 是否為白名單 admin（圖片串流授權用，該路由只掛 authenticateToken）*/
 async function isAdminEmail(email: string): Promise<boolean> {
   if (!email) return false;
-  const { data } = await supabaseAdmin
-    .from("admin_whitelist")
-    .select("email")
-    .eq("email", email)
-    .eq("is_active", true)
-    .maybeSingle();
-  return !!data;
+  // 原程式不看 error:查詢失敗 = 不是 admin(→ 403),保留(規範 §4.2 ①)
+  try {
+    const data = await db.maybeOne(
+      `SELECT email FROM admin_whitelist WHERE email = $1 AND is_active = true`,
+      [email],
+    );
+    return !!data;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -140,28 +150,38 @@ async function resolveAuthorNames(
   const ids = Array.from(new Set(userIds)).filter((n) => Number.isFinite(n));
   if (ids.length === 0) return map;
 
-  const { data: users } = await supabaseAdmin
-    .from("users")
-    .select("user_id, username, display_name, email")
-    .in("user_id", ids);
+  // 原程式不看 error(查不到就退回 `用戶#id`)→ 錯誤當空陣列(規範 §4.2 ①)
+  let users: { user_id: number; username: string; display_name: string | null; email: string }[] = [];
+  try {
+    users = await db.many(
+      `SELECT user_id, username, display_name, email FROM users WHERE user_id = ANY($1::int[])`,
+      [ids],
+    );
+  } catch {
+    users = [];
+  }
 
-  const emails = (users || [])
+  const emails = users
     .map((u) => u.email)
     .filter(Boolean) as string[];
   const adminNameByEmail = new Map<string, string>();
   if (emails.length) {
-    const { data: admins } = await supabaseAdmin
-      .from("admin_whitelist")
-      .select("email, display_name")
-      .in("email", emails)
-      .eq("is_active", true);
-    (admins || []).forEach((a) => {
+    let admins: { email: string | null; display_name: string | null }[] = [];
+    try {
+      admins = await db.many(
+        `SELECT email, display_name FROM admin_whitelist WHERE email = ANY($1::text[]) AND is_active = true`,
+        [emails],
+      );
+    } catch {
+      admins = [];
+    }
+    admins.forEach((a) => {
       if (a.email && a.display_name)
         adminNameByEmail.set(a.email, a.display_name);
     });
   }
 
-  (users || []).forEach((u) => {
+  users.forEach((u) => {
     const adminName = u.email ? adminNameByEmail.get(u.email) : null;
     map.set(
       u.user_id,
@@ -177,27 +197,32 @@ async function loadThreadMessages(
 ): Promise<
   (MessageRow & { author_name: string; images: MessageImage[] })[]
 > {
-  const { data: messages, error } = await supabaseAdmin
-    .from("feedback_messages")
-    .select(
-      "id, thread_id, author_role, author_user_id, content, created_at, updated_at",
-    )
-    .eq("thread_id", threadId)
-    .order("created_at", { ascending: true });
-  if (error) throw error;
-
-  const rows = (messages || []) as MessageRow[];
+  const rows = await db.many<MessageRow>(
+    `SELECT id, thread_id, author_role, author_user_id, content, created_at, updated_at
+       FROM feedback_messages
+      WHERE thread_id = $1
+      ORDER BY created_at ASC`,
+    [threadId],
+  );
   if (rows.length === 0) return [];
 
   const messageIds = rows.map((m) => m.id);
-  const { data: images } = await supabaseAdmin
-    .from("feedback_images")
-    .select("id, message_id, original_name, mime_type, size, created_at")
-    .in("message_id", messageIds)
-    .order("created_at", { ascending: true });
+  // 原程式不看 error(圖片查不到就當沒圖)→ 錯誤當空陣列
+  let images: { id: string; message_id: string; original_name: string | null; mime_type: string | null; size: number | null }[] = [];
+  try {
+    images = await db.many(
+      `SELECT id, message_id, original_name, mime_type, size, created_at
+         FROM feedback_images
+        WHERE message_id = ANY($1::uuid[])
+        ORDER BY created_at ASC`,
+      [messageIds],
+    );
+  } catch {
+    images = [];
+  }
 
   const imagesByMsg = new Map<string, MessageImage[]>();
-  (images || []).forEach((img) => {
+  images.forEach((img) => {
     const list = imagesByMsg.get(img.message_id) || [];
     list.push({
       id: img.id,
@@ -243,17 +268,18 @@ async function attachImages(
         continue;
       }
 
-      const { error: insErr } = await supabaseAdmin
-        .from("feedback_images")
-        .insert({
-          message_id: messageId,
-          file_path: filePath,
-          original_name: file.originalname || null,
-          mime_type: file.mimetype,
-          size: file.size,
-        });
+      let insErr: unknown = null;
+      try {
+        await db.query(
+          `INSERT INTO feedback_images (message_id, file_path, original_name, mime_type, size)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [messageId, filePath, file.originalname || null, file.mimetype, file.size],
+        );
+      } catch (e) {
+        insErr = e;
+      }
       if (insErr) {
-        logger.error("反饋圖片寫入失敗", insErr, { threadId, messageId });
+        logger.error("反饋圖片寫入失敗", insErr as Error, { threadId, messageId });
         // 回收剛上傳的孤兒檔
         await supabaseAdmin.storage.from(FEEDBACK_BUCKET).remove([filePath]);
         continue;
@@ -289,16 +315,24 @@ async function buildThreadSummaries(
   const threadIds = threads.map((t) => t.id);
 
   // 每串的訊息（用於算數量 + 取最後一則預覽 + 首則內容）
-  const { data: msgs } = await supabaseAdmin
-    .from("feedback_messages")
-    .select("id, thread_id, content, author_role, created_at")
-    .in("thread_id", threadIds)
-    .order("created_at", { ascending: true });
+  // 原程式不看 error(查不到就 0 則)→ 錯誤當空陣列
+  let msgs: { id: string; thread_id: string; content: string; author_role: string; created_at: string }[] = [];
+  try {
+    msgs = await db.many(
+      `SELECT id, thread_id, content, author_role, created_at
+         FROM feedback_messages
+        WHERE thread_id = ANY($1::uuid[])
+        ORDER BY created_at ASC`,
+      [threadIds],
+    );
+  } catch {
+    msgs = [];
+  }
 
   const countByThread = new Map<string, number>();
   const firstByThread = new Map<string, { content: string }>();
   const lastByThread = new Map<string, { id: string; content: string }>();
-  (msgs || []).forEach((m) => {
+  msgs.forEach((m) => {
     countByThread.set(m.thread_id, (countByThread.get(m.thread_id) || 0) + 1);
     if (!firstByThread.has(m.thread_id))
       firstByThread.set(m.thread_id, { content: m.content });
@@ -306,15 +340,22 @@ async function buildThreadSummaries(
   });
 
   // 哪些訊息有圖（用於卡片縮圖標記）
-  const msgIds = (msgs || []).map((m) => m.id);
+  const msgIds = msgs.map((m) => m.id);
   const imageByMsg = new Map<string, string>(); // message_id → 第一張 image id
   if (msgIds.length) {
-    const { data: imgs } = await supabaseAdmin
-      .from("feedback_images")
-      .select("id, message_id, created_at")
-      .in("message_id", msgIds)
-      .order("created_at", { ascending: true });
-    (imgs || []).forEach((img) => {
+    let imgs: { id: string; message_id: string }[] = [];
+    try {
+      imgs = await db.many(
+        `SELECT id, message_id, created_at
+           FROM feedback_images
+          WHERE message_id = ANY($1::uuid[])
+          ORDER BY created_at ASC`,
+        [msgIds],
+      );
+    } catch {
+      imgs = [];
+    }
+    imgs.forEach((img) => {
       if (!imageByMsg.has(img.message_id))
         imageByMsg.set(img.message_id, img.id);
     });
@@ -322,7 +363,7 @@ async function buildThreadSummaries(
 
   // 每串第一張圖（依訊息時間序找第一個有圖的訊息）
   const firstImageByThread = new Map<string, string>();
-  (msgs || []).forEach((m) => {
+  msgs.forEach((m) => {
     if (firstImageByThread.has(m.thread_id)) return;
     const imgId = imageByMsg.get(m.id);
     if (imgId) firstImageByThread.set(m.thread_id, imgId);
@@ -358,21 +399,26 @@ async function notifyCounterpart(params: {
   authorUserId: number;
 }): Promise<void> {
   const { threadId, title, content, authorRole, authorUserId } = params;
-  const { data: whitelist } = await supabaseAdmin
-    .from("admin_whitelist")
-    .select("email")
-    .eq("is_active", true);
-  const emails = (whitelist || []).map((w) => w.email).filter(Boolean);
+  // 原程式不看 error(查不到就不通知)→ 錯誤當空陣列
+  let whitelist: { email: string | null }[] = [];
+  try {
+    whitelist = await db.many(`SELECT email FROM admin_whitelist WHERE is_active = true`);
+  } catch {
+    whitelist = [];
+  }
+  const emails = whitelist.map((w) => w.email).filter(Boolean);
   if (!emails.length) return;
 
-  const { data: users } = await supabaseAdmin
-    .from("users")
-    .select("user_id, email")
-    .in("email", emails);
+  let users: { user_id: number; email: string }[] = [];
+  try {
+    users = await db.many(`SELECT user_id, email FROM users WHERE email = ANY($1::text[])`, [emails]);
+  } catch {
+    users = [];
+  }
 
   const devEmail = (process.env.DEVELOPER_EMAIL || "").toLowerCase();
   // 收件者：開發者發言 → 通知非開發者（教練）；教練發言 → 通知開發者。
-  const recipients = (users || []).filter((u) => {
+  const recipients = users.filter((u) => {
     if (Number(u.user_id) === authorUserId) return false; // 不通知自己
     const isDev = devEmail && String(u.email || "").toLowerCase() === devEmail;
     return authorRole === "developer" ? !isDev : isDev;
@@ -380,7 +426,7 @@ async function notifyCounterpart(params: {
   // 若無法辨識開發者（未設 DEVELOPER_EMAIL），退回通知所有其他 admin，避免漏訊。
   const targets = recipients.length
     ? recipients
-    : (users || []).filter((u) => Number(u.user_id) !== authorUserId);
+    : users.filter((u) => Number(u.user_id) !== authorUserId);
 
   const roleLabel = authorRole === "developer" ? "開發者" : "教練";
   const preview = (content || "").slice(0, 80);
@@ -414,30 +460,29 @@ router.get(
       const offset = (page - 1) * limit;
       const statusFilter = String(req.query.status || "").trim();
 
-      let query = supabaseAdmin
-        .from("feedback_threads")
-        .select("id, user_id, title, status, created_at, updated_at", {
-          count: "exact",
-        })
-        .order("updated_at", { ascending: false })
-        .range(offset, offset + limit - 1);
-
-      if (
-        statusFilter &&
-        (THREAD_STATUSES as readonly string[]).includes(statusFilter)
-      ) {
-        query = query.eq("status", statusFilter);
-      }
+      const status =
+        statusFilter && (THREAD_STATUSES as readonly string[]).includes(statusFilter)
+          ? statusFilter
+          : null;
 
       const safeSearch = sanitizeSearchQuery(req.query.search);
-      if (safeSearch) {
-        query = query.ilike("title", `%${safeSearch}%`);
-      }
+      const pattern = safeSearch ? likePattern(safeSearch) : null;
 
-      const { data: threads, error, count } = await query;
-      if (error) throw error;
+      const { limit: take, offset: skip } = rangeToLimit(offset, offset + limit - 1);
+      // 超過最後一頁:原本 PostgREST 416 → 500;現在回空清單 + 正確 total(KD-03)
+      const [threads, count] = await Promise.all([
+        db.many<ThreadRow>(
+          `SELECT id, user_id, title, status, created_at, updated_at
+             FROM feedback_threads
+            WHERE ${THREADS_LIST_WHERE}
+            ORDER BY updated_at DESC
+            LIMIT $3 OFFSET $4`,
+          [status, pattern, take, skip],
+        ),
+        db.count(`SELECT count(*) FROM feedback_threads WHERE ${THREADS_LIST_WHERE}`, [status, pattern]),
+      ]);
 
-      const summaries = await buildThreadSummaries((threads || []) as ThreadRow[]);
+      const summaries = await buildThreadSummaries(threads);
 
       res.json({
         threads: summaries,
@@ -461,16 +506,11 @@ router.get(
     try {
       const results = await Promise.all(
         THREAD_STATUSES.map(async (status) => {
-          const { count } = await supabaseAdmin
-            .from("feedback_threads")
-            .select("id", { count: "exact", head: true })
-            .eq("status", status);
+          const count = await db.count(`SELECT count(*) FROM feedback_threads WHERE status = $1`, [status]);
           return [status, count || 0] as const;
         }),
       );
-      const { count: total } = await supabaseAdmin
-        .from("feedback_threads")
-        .select("id", { count: "exact", head: true });
+      const total = await db.count(`SELECT count(*) FROM feedback_threads`);
 
       const byStatus = Object.fromEntries(results) as Record<
         ThreadStatus,
@@ -522,26 +562,21 @@ router.post(
 
       const status = nextStatusAfter(authorRole);
 
-      // 建立 thread（user_id = 發起者本人）
-      const { data: thread, error: tErr } = await supabaseAdmin
-        .from("feedback_threads")
-        .insert({ user_id: userId, title, status })
-        .select("id, user_id, title, status, created_at, updated_at")
-        .single();
-      if (tErr) throw tErr;
-
-      // 首則訊息
-      const { data: message, error: mErr } = await supabaseAdmin
-        .from("feedback_messages")
-        .insert({
-          thread_id: thread.id,
-          author_role: authorRole,
-          author_user_id: userId,
-          content,
-        })
-        .select("id")
-        .single();
-      if (mErr) throw mErr;
+      // 建立 thread（user_id = 發起者本人）+ 首則訊息:包成交易(規範 §6.5)——
+      // 原本兩步非交易,首則訊息失敗會留下空串;正常路徑結果相同。圖片在交易提交後才上傳(需要訊息已存在)
+      const { thread, message } = await db.tx(async (t) => {
+        const thread = await t.one<ThreadRow>(
+          `INSERT INTO feedback_threads (user_id, title, status) VALUES ($1, $2, $3)
+           RETURNING id, user_id, title, status, created_at, updated_at`,
+          [userId, title, status],
+        );
+        const message = await t.one<{ id: string }>(
+          `INSERT INTO feedback_messages (thread_id, author_role, author_user_id, content)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [thread.id, authorRole, userId, content],
+        );
+        return { thread, message };
+      });
 
       if (files.length) {
         await attachImages(thread.id, message.id, files);
@@ -573,11 +608,16 @@ router.get(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const id = String(req.params.id || "");
-      const { data: thread } = await supabaseAdmin
-        .from("feedback_threads")
-        .select("id, user_id, title, status, created_at, updated_at")
-        .eq("id", id)
-        .maybeSingle();
+      // 原程式不看 error:id 不是 uuid(22P02)等錯誤 → 404,保留
+      let thread: ThreadRow | null = null;
+      try {
+        thread = await db.maybeOne<ThreadRow>(
+          `SELECT id, user_id, title, status, created_at, updated_at FROM feedback_threads WHERE id = $1`,
+          [id],
+        );
+      } catch {
+        thread = null;
+      }
       if (!thread) {
         res.status(404).json({ error: "反饋不存在" });
         return;
@@ -623,38 +663,36 @@ router.post(
         return;
       }
 
-      const { data: thread } = await supabaseAdmin
-        .from("feedback_threads")
-        .select("id, user_id, title")
-        .eq("id", id)
-        .maybeSingle();
+      // 原程式不看 error:id 不是 uuid 等錯誤 → 404,保留
+      let thread: { id: string; user_id: number; title: string } | null = null;
+      try {
+        thread = await db.maybeOne(`SELECT id, user_id, title FROM feedback_threads WHERE id = $1`, [id]);
+      } catch {
+        thread = null;
+      }
       if (!thread) {
         res.status(404).json({ error: "反饋不存在" });
         return;
       }
 
-      const { data: message, error: mErr } = await supabaseAdmin
-        .from("feedback_messages")
-        .insert({
-          thread_id: id,
-          author_role: authorRole,
-          author_user_id: userId,
-          content,
-        })
-        .select("id")
-        .single();
-      if (mErr) throw mErr;
+      const message = await db.one<{ id: string }>(
+        `INSERT INTO feedback_messages (thread_id, author_role, author_user_id, content)
+         VALUES ($1, $2, $3, $4) RETURNING id`,
+        [id, authorRole, userId, content],
+      );
 
       if (files.length) await attachImages(id, message.id, files);
 
-      // 回覆後 → 等待對方回應
-      await supabaseAdmin
-        .from("feedback_threads")
-        .update({
-          status: nextStatusAfter(authorRole),
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", id);
+      // 回覆後 → 等待對方回應(原程式不看 error:狀態沒改成也照樣回 201)→ 錯誤只記 log
+      try {
+        await db.query(`UPDATE feedback_threads SET status = $2, updated_at = $3 WHERE id = $1`, [
+          id,
+          nextStatusAfter(authorRole),
+          new Date().toISOString(),
+        ]);
+      } catch (e) {
+        logger.error("反饋回覆後更新狀態失敗", e as Error, { threadId: id });
+      }
 
       void notifyCounterpart({
         threadId: id,
@@ -685,13 +723,11 @@ router.put(
         res.status(400).json({ error: "狀態值無效" });
         return;
       }
-      const { data, error } = await supabaseAdmin
-        .from("feedback_threads")
-        .update({ status, updated_at: new Date().toISOString() })
-        .eq("id", id)
-        .select("id, status, updated_at")
-        .maybeSingle();
-      if (error) throw error;
+      // 原 `if (error) throw error`:id 不是 uuid → 500(不是 404),保留
+      const data = await db.maybeOne(
+        `UPDATE feedback_threads SET status = $2, updated_at = $3 WHERE id = $1 RETURNING id, status, updated_at`,
+        [id, status, new Date().toISOString()],
+      );
       if (!data) {
         res.status(404).json({ error: "反饋不存在" });
         return;
@@ -721,13 +757,10 @@ router.put(
         res.status(400).json({ error: `標題需在 ${TITLE_MAX} 字以內` });
         return;
       }
-      const { data, error } = await supabaseAdmin
-        .from("feedback_threads")
-        .update({ title, updated_at: new Date().toISOString() })
-        .eq("id", id)
-        .select("id, title, updated_at")
-        .maybeSingle();
-      if (error) throw error;
+      const data = await db.maybeOne(
+        `UPDATE feedback_threads SET title = $2, updated_at = $3 WHERE id = $1 RETURNING id, title, updated_at`,
+        [id, title, new Date().toISOString()],
+      );
       if (!data) {
         res.status(404).json({ error: "反饋不存在" });
         return;
@@ -748,11 +781,13 @@ router.delete(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const id = String(req.params.id || "");
-      const { data: thread } = await supabaseAdmin
-        .from("feedback_threads")
-        .select("id")
-        .eq("id", id)
-        .maybeSingle();
+      // 原程式不看 error:id 不是 uuid 等錯誤 → 404,保留
+      let thread: { id: string } | null = null;
+      try {
+        thread = await db.maybeOne(`SELECT id FROM feedback_threads WHERE id = $1`, [id]);
+      } catch {
+        thread = null;
+      }
       if (!thread) {
         res.status(404).json({ error: "反饋不存在" });
         return;
@@ -762,23 +797,16 @@ router.delete(
       await deleteThreadImages(id);
 
       // 刪 DB：先刪 messages（feedback_images 若無 FK cascade 則一併處理）
-      const { data: msgs } = await supabaseAdmin
-        .from("feedback_messages")
-        .select("id")
-        .eq("thread_id", id);
-      const msgIds = (msgs || []).map((m) => m.id);
-      if (msgIds.length) {
-        await supabaseAdmin
-          .from("feedback_images")
-          .delete()
-          .in("message_id", msgIds);
-      }
-      await supabaseAdmin.from("feedback_messages").delete().eq("thread_id", id);
-      const { error } = await supabaseAdmin
-        .from("feedback_threads")
-        .delete()
-        .eq("id", id);
-      if (error) throw error;
+      // 多步刪除包成交易(規範 §6.5);雲端三張表都有 ON DELETE CASCADE,正常路徑結果相同
+      await db.tx(async (t) => {
+        const msgs = await t.many<{ id: string }>(`SELECT id FROM feedback_messages WHERE thread_id = $1`, [id]);
+        const msgIds = msgs.map((m) => m.id);
+        if (msgIds.length) {
+          await t.query(`DELETE FROM feedback_images WHERE message_id = ANY($1::uuid[])`, [msgIds]);
+        }
+        await t.query(`DELETE FROM feedback_messages WHERE thread_id = $1`, [id]);
+        await t.query(`DELETE FROM feedback_threads WHERE id = $1`, [id]);
+      });
 
       res.json({ success: true });
     } catch (err) {
@@ -826,11 +854,16 @@ router.get(
         return;
       }
 
-      const { data: img } = await supabaseAdmin
-        .from("feedback_images")
-        .select("id, message_id, file_path, mime_type, original_name")
-        .eq("id", imageId)
-        .maybeSingle();
+      // 原程式不看 error:imageId 不是 uuid 等錯誤 → 404,保留
+      let img: { id: string; message_id: string; file_path: string; mime_type: string; original_name: string } | null = null;
+      try {
+        img = await db.maybeOne(
+          `SELECT id, message_id, file_path, mime_type, original_name FROM feedback_images WHERE id = $1`,
+          [imageId],
+        );
+      } catch {
+        img = null;
+      }
       if (!img) {
         res.status(404).json({ error: "圖片不存在" });
         return;
@@ -885,11 +918,13 @@ router.put(
         return;
       }
 
-      const { data: msg } = await supabaseAdmin
-        .from("feedback_messages")
-        .select("id, author_user_id")
-        .eq("id", messageId)
-        .maybeSingle();
+      // 原程式不看 error:messageId 不是 uuid 等錯誤 → 404,保留
+      let msg: { id: string; author_user_id: number | null } | null = null;
+      try {
+        msg = await db.maybeOne(`SELECT id, author_user_id FROM feedback_messages WHERE id = $1`, [messageId]);
+      } catch {
+        msg = null;
+      }
       if (!msg) {
         res.status(404).json({ error: "訊息不存在" });
         return;
@@ -900,13 +935,10 @@ router.put(
         return;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("feedback_messages")
-        .update({ content, updated_at: new Date().toISOString() })
-        .eq("id", messageId)
-        .select("id, content, updated_at")
-        .single();
-      if (error) throw error;
+      const data = await db.one(
+        `UPDATE feedback_messages SET content = $2, updated_at = $3 WHERE id = $1 RETURNING id, content, updated_at`,
+        [messageId, content, new Date().toISOString()],
+      );
       res.json(data);
     } catch (err) {
       logger.error("編輯反饋訊息失敗", err as Error);
@@ -925,11 +957,15 @@ router.delete(
       const userId = Number(req.user?.userId);
       const messageId = String(req.params.messageId || "");
 
-      const { data: msg } = await supabaseAdmin
-        .from("feedback_messages")
-        .select("id, thread_id, author_user_id")
-        .eq("id", messageId)
-        .maybeSingle();
+      // 原程式不看 error:messageId 不是 uuid 等錯誤 → 404,保留
+      let msg: { id: string; thread_id: string; author_user_id: number | null } | null = null;
+      try {
+        msg = await db.maybeOne(`SELECT id, thread_id, author_user_id FROM feedback_messages WHERE id = $1`, [
+          messageId,
+        ]);
+      } catch {
+        msg = null;
+      }
       if (!msg) {
         res.status(404).json({ error: "訊息不存在" });
         return;
@@ -940,24 +976,24 @@ router.delete(
       }
 
       // 清該訊息的圖（DB + storage best-effort）
-      const { data: imgs } = await supabaseAdmin
-        .from("feedback_images")
-        .select("id, file_path")
-        .eq("message_id", messageId);
-      const paths = (imgs || []).map((i) => i.file_path).filter(Boolean);
+      // 原程式不看這兩步的 error(圖片清不掉也繼續刪訊息;FK 有 CASCADE)→ 錯誤當空 / 只記 log
+      let imgs: { id: string; file_path: string }[] = [];
+      try {
+        imgs = await db.many(`SELECT id, file_path FROM feedback_images WHERE message_id = $1`, [messageId]);
+      } catch {
+        imgs = [];
+      }
+      const paths = imgs.map((i) => i.file_path).filter(Boolean);
       if (paths.length) {
         await supabaseAdmin.storage.from(FEEDBACK_BUCKET).remove(paths);
-        await supabaseAdmin
-          .from("feedback_images")
-          .delete()
-          .eq("message_id", messageId);
+        try {
+          await db.query(`DELETE FROM feedback_images WHERE message_id = $1`, [messageId]);
+        } catch (e) {
+          logger.error("刪除反饋訊息圖片列失敗", e as Error, { messageId });
+        }
       }
 
-      const { error } = await supabaseAdmin
-        .from("feedback_messages")
-        .delete()
-        .eq("id", messageId);
-      if (error) throw error;
+      await db.query(`DELETE FROM feedback_messages WHERE id = $1`, [messageId]);
 
       res.json({ success: true });
     } catch (err) {
