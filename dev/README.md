@@ -8,6 +8,8 @@ bash dev/scripts/reset.sh     # 資料還原到快照(秒級)
 bash dev/scripts/down.sh      # 整組刪除(容器 + volume)
 cd backend && npm run test:db # db 模組:型別 / 介面 / 與 PostgREST 逐字比對
 cd backend && npm run contract            # 對照測試(OLD vs NEW),報表 dev/out/contract-latest.{md,json,html}
+cd backend && npm run test:realtime       # 即時通訊(SSE / NOTIFY):單元 + 兩個後端行程的藍綠 / 安全整合測試(埠 = CONTRACT_PORT_BASE + 40~47)
+cd frontend && npm run test:realtime      # 前端即時連線用戶端(借用 backend 的 tsx,frontend 不必 npm ci)
 cd backend && npm run verify -- --fresh --repeat 5   # 全套驗收:重建 → tsc → 單元測試 → check:db → runner ×5 → api-js / oauth 比對
 ```
 

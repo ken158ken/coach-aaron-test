@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 一條指令跑完全套驗證(pure-pg 改寫的合併驗收用):
-#   tsc → db 模組測試 → 比對規則自我測試 → check:db(含檢查器 self-test)→ 對照測試 runner
+#   tsc → db 模組測試 → 比對規則自我測試 → 即時通訊測試(後端 + 前端用戶端)→ check:db(含檢查器 self-test)→ 對照測試 runner
 #   → api/*.js 比對(api-js-compare)→ utils/oauth.ts 比對(oauth-compare)
 #
 #   bash dev/scripts/verify-all.sh                 # 用現有對照環境
@@ -42,6 +42,8 @@ cd "$BACKEND" || exit 2
 step "TypeScript 編譯(tsc --noEmit)" npx tsc --noEmit -p .
 step "db 模組測試(test:db)" npm run --silent test:db
 step "比對規則自我測試(test:contract-lib)" npm run --silent test:contract-lib
+step "即時通訊測試(test:realtime:hub / 信封 / 兩行程藍綠 / 安全)" npm run --silent test:realtime
+step "前端即時連線用戶端測試(frontend test:realtime)" npm --prefix ../frontend run --silent test:realtime
 step "SQL 拼接檢查器 self-test" node ../scripts/check-db-calls.mjs --self-test
 step "改寫進度 + SQL 拼接檢查(check:db --strict)" node ../scripts/check-db-calls.mjs --strict
 

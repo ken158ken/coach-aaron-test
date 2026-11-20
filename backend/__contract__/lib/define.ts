@@ -110,6 +110,7 @@ export const PARALLEL_NOTIFICATIONS = {
   ignoreColumns: [{ column: "notifications.id", reason: "Promise.all 並行 INSERT 多筆通知,serial id 由誰先寫入決定(兩邊各自競態)" }],
   effects: {
     unordered: { reason: "Promise.all 並行送出的通知廣播,先後不固定" },
-    ignore: [{ path: "$.detail.messages[*].payload.id", reason: "廣播 payload 是剛寫入的通知列,id 同上是競態" }],
+    // 即時事件的正規形狀是 { kind: "realtime", topic, event, payload }(lib/notifyTap.ts);Storage 呼叫沒有 payload,不受影響
+    ignore: [{ path: "$.payload.id", reason: "即時事件 payload 是剛寫入的通知列,id 同上是競態" }],
   },
 } satisfies Pick<ContractCase, "ignoreColumns" | "effects">;

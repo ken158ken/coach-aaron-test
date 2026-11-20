@@ -4,8 +4,8 @@
  *
  * 一個入口 createNotification(...) 同時做三件事：
  *   1. 寫入 DB notifications 表（持久化、可查歷史）
- *   2. Supabase Realtime broadcast 到 channel `user-{userId}` 事件 'new_notification'
- *      → 用戶當下的瀏覽器 / app 即時收到（in-app 鈴鐺 / toast）
+ *   2. 即時事件 'new_notification'(realtime/publish → PG NOTIFY → SSE,只送給該用戶本人;見 docs/即時通訊.md)
+ *      → 用戶當下的瀏覽器即時收到（in-app 鈴鐺 / toast）
  *   3. 若用戶有 push_subscriptions，依 provider 分流推播：
  *        - 'web' → web-push（VAPID）給瀏覽器
  *        - 'fcm' → Firebase Admin SDK 給 Android app
@@ -16,7 +16,7 @@
 
 import admin from "firebase-admin";
 import webpush from "web-push";
-import { supabaseAdmin } from "../config/supabase.js"; // 只用 Realtime(channel().send),W6 另行處理
+import { publishToUser } from "../realtime/publish.js";
 import { db } from "../db/index.js";
 import { logger } from "./logger.js";
 
@@ -127,15 +127,9 @@ export async function createNotification(
     );
     notifRow = data;
 
-    // 2. Realtime broadcast 給該用戶
+    // 2. 即時推給該用戶(realtime/publish → PG NOTIFY → 只送到該使用者自己的 SSE 連線)
     try {
-      await supabaseAdmin
-        .channel(`user-${userId}`)
-        .send({
-          type: "broadcast",
-          event: "new_notification",
-          payload: data,
-        });
+      await publishToUser(userId, "new_notification", data);
     } catch (err) {
       logger.warn("通知 broadcast 失敗（不阻擋）", {
         error: (err as Error)?.message,

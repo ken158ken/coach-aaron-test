@@ -456,8 +456,8 @@ export default defineCases("chat", [
 | `headers` | 例:cron `{ authorization: "Bearer contract-cron-secret-0123456789abcdef" }` |
 | `unordered` / `ignore` | 只用在真的無序 / 真的隨機的欄位,**每條都要寫 reason**;審查會看 |
 | `ignoreColumns` | 資料庫欄位不比:`[{ column: "表.欄", reason }]`。只刪這一欄(該表其他欄、列數照比)。用在 `Date.now()` 填的欄、bcrypt 雜湊、`Math.random()` 代碼、並行寫入的 serial id |
-| `effects` | Storage / Realtime 副作用:`{ unordered: { reason }, ignore: [{ path, reason }] }`(`$` = 一筆副作用 `{kind, method, path, detail}`) |
-| `PARALLEL_NOTIFICATIONS` | `lib/define.ts` 匯出的現成設定(`...PARALLEL_NOTIFICATIONS`):`Promise.all` 一次寫多筆通知時用——只忽略 `notifications.id` 與廣播 payload 的 id、副作用不比先後 |
+| `effects` | Storage / Realtime 副作用:`{ unordered: { reason }, ignore: [{ path, reason }] }`(`$` = 一筆副作用:Storage `{kind, method, path, detail}`;即時事件 `{kind: "realtime", topic, event, payload}`,見 `docs/即時通訊.md` §9)。Storage 與即時事件分兩份清單各自比 |
+| `PARALLEL_NOTIFICATIONS` | `lib/define.ts` 匯出的現成設定(`...PARALLEL_NOTIFICATIONS`):`Promise.all` 一次寫多筆通知時用——只忽略 `notifications.id` 與即時事件 payload 的 id(`$.payload.id`)、副作用不比先後 |
 | `multipart` | `multipart/form-data` 本體(與 `body` 互斥):`{ fields: {k: v}, files: [{ field, filename, contentType, data: "utf8" \| { base64 } }] }` |
 | `tables` | 只比這些表(**不要用來繞過比對**;整表比對已與列順序無關,單一欄位用 `ignoreColumns`) |
 | `knownDiff` | 預期不同(§9 的 KD 編號)。報表列為「≈ 刻意差異」 |
@@ -472,7 +472,7 @@ export default defineCases("chat", [
 
 ### 8.3 比對規則(`__contract__/lib/compare.ts`)
 
-嚴格比對:HTTP 狀態碼、`content-type / cache-control / location / content-disposition / retry-after`、set-cookie 名稱、JSON 本體(值、型別、**物件鍵順序**)、Storage / Realtime 呼叫(經假閘道記錄)、寫入的表與寫入後的整列內容。只有三種正規化:①執行當下產生的時間(兩邊都晚於開始、相差 ≤ 5 秒)視為相同 ②新產生的 uuid 依出現順序編號 ③JWT 字串。其餘一律逐字。
+嚴格比對:HTTP 狀態碼、`content-type / cache-control / location / content-disposition / retry-after`、set-cookie 名稱、JSON 本體(值、型別、**物件鍵順序**)、Storage 呼叫(經假閘道記錄)、即時事件(OLD 經假閘道、NEW 在 cand 上 LISTEN `aaron_rt`,換算成同一形狀)、寫入的表與寫入後的整列內容。只有三種正規化:①執行當下產生的時間(兩邊都晚於開始、相差 ≤ 5 秒)視為相同 ②新產生的 uuid 依出現順序編號 ③JWT 字串。其餘一律逐字。
 
 整合時補的規則(`lib/compare.ts` 規則 6、`run.ts`):
 - **整表比對與列順序無關**:dump 依主鍵排序,主鍵是 `gen_random_uuid()` 的表(chat_conversations、feedback_threads…)新列位置隨機 → 以前約 1/8~1/4 誤判。現在兩邊各自依「正規化後的內容」排序(新 uuid → `<UUID>`、當下時間 → `<NOW>` 只用來排序)再逐列嚴格比:列數、每欄值 / 型別 / 鍵順序、新 uuid 在各表之間的對應照樣全比。證明:`npm run test:contract-lib`(10 項,含改一欄 / 多一列 / 重複列 / uuid 對應錯 / id 配錯都會抓到)與 `--tamper-cand` 實測。
@@ -515,7 +515,7 @@ export default defineCases("chat", [
 
 ## 10. 不在這次改寫範圍(原樣留著)
 
-- **Storage**(`supabaseAdmin.storage.from(…)…`,約 22 處)與 **Realtime**(`supabaseAdmin.channel(…)`,2 處):另有工作包 W5 / W6。這些呼叫**原封不動**,所以這些檔的 `import { supabaseAdmin } from "../config/supabase.js"` 也要留著(只拿來用 storage / channel)。對照測試經假閘道記錄這些呼叫,兩邊要一樣。
+- **Storage**(`supabaseAdmin.storage.from(…)…`,約 22 處)與 **Realtime**(`supabaseAdmin.channel(…)`,2 處;**已由 W5 改成 `realtime/publish`**,見 `docs/即時通訊.md`):另有工作包 W5 / W6。這些呼叫**原封不動**,所以這些檔的 `import { supabaseAdmin } from "../config/supabase.js"` 也要留著(只拿來用 storage / channel)。對照測試經假閘道記錄這些呼叫,兩邊要一樣。
 - `backend/config/supabase.ts`、`utils/env.ts` 的 SUPABASE_* 檢查、`package.json` 的 `@supabase/supabase-js`:W7 收尾時才拿掉。
 - 前端、Android App、部署(`~/aaron-coach`)。
 

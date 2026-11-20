@@ -2,13 +2,19 @@
  * Realtime 訂閱封裝
  * @module services/realtime.service
  *
- * 模式：每個對話一個 channel `conv-{uuid}`
- * 後端寫入訊息後用 service_role 在該 channel broadcast 'new_message' 事件
+ * 底層是一條 SSE 連線(realtime.client.ts,`GET /api/realtime/stream`,必須登入)。伺服器只推
+ * 「本人的通知」與「他目前是成員的對話」的事件;這裡在本機依 conversation_id 分派給各個訂閱者。
+ * 對外介面與原本(Supabase Realtime 版)相同:subscribeConversation / subscribeMany 同步回傳 cleanup。
+ *
+ * 新增:
+ *   - onResync:連上 / 重連 / 伺服器要求時呼叫 → 訂閱者從 REST 重抓(補斷線期間漏掉的事件)
+ *   - subscribeNotifications:本人的 new_notification(取代 useNotifications 直接訂閱 `user-{id}` 頻道)
+ *   - setRealtimeIdentity:登入 / 登出 / 換人時由 useNotifications 呼叫(登出立即關閉連線)
  */
 
-import type { RealtimeChannel } from "@supabase/supabase-js";
-import { getSupabaseClient } from "./supabase.client";
+import { getAuthToken, getBaseURL } from "../api";
 import type { ChatMessage } from "./chat.service";
+import { RealtimeClient, type RealtimeEventName } from "./realtime.client";
 
 type NewMessageHandler = (msg: ChatMessage) => void;
 type MembersChangedHandler = (data: {
@@ -19,70 +25,83 @@ type MembersChangedHandler = (data: {
 interface SubscribeOptions {
   onNewMessage?: NewMessageHandler;
   onMembersChanged?: MembersChangedHandler;
+  /** 重連後請重抓(可能漏了事件) */
+  onResync?: () => void;
 }
 
-/**
- * 訂閱單一對話 channel；回傳 unsubscribe function。
- *
- * ⚠️ supabase-js 現在是動態 import（見 supabase.client.ts 的註解），
- *    所以訂閱本身是非同步的。對外仍保持「同步回傳 cleanup」的介面，
- *    讓 useEffect 的 return 不用改成 async：
- *      - 若在 client 還沒載好就先 unsubscribe（React 18 StrictMode
- *        的 mount→unmount→mount、或使用者快速切換對話），以 `cancelled`
- *        旗標讓 channel 建立後立刻被移除，不會留下殭屍訂閱。
- */
+let _client: RealtimeClient | null = null;
+
+/** 本分頁唯一的連線(SSR 時不建立) */
+function client(): RealtimeClient | null {
+  if (typeof window === "undefined") return null;
+  if (_client) return _client;
+  _client = new RealtimeClient({
+    fetch: (url, init) => window.fetch(url, init),
+    url: () => `${getBaseURL()}/api/realtime/stream`,
+    getToken: getAuthToken,
+    doc: document,
+    win: window,
+    log: (msg, detail) => console.warn(msg, detail ?? ""),
+  });
+  return _client;
+}
+
+/** 登入身分(user_id)或 null(登出)。換人會用新身分重連;登出立即關閉。 */
+export function setRealtimeIdentity(userId: string | number | null): void {
+  client()?.setIdentity(userId);
+}
+
+/** 訂閱單一對話;回傳 unsubscribe function。 */
 export function subscribeConversation(
   conversationId: string,
   opts: SubscribeOptions,
 ): () => void {
-  let cancelled = false;
-  let cleanup: (() => void) | null = null;
-
-  void getSupabaseClient()
-    .then((client) => {
-      const channel: RealtimeChannel = client.channel(
-        `conv-${conversationId}`,
-        { config: { broadcast: { self: false } } },
-      );
-      cleanup = () => {
-        void client.removeChannel(channel);
-      };
-      if (cancelled) {
-        cleanup();
-        return;
-      }
-      if (opts.onNewMessage) {
-        channel.on("broadcast", { event: "new_message" }, ({ payload }) => {
-          opts.onNewMessage!(payload as ChatMessage);
-        });
-      }
-      if (opts.onMembersChanged) {
-        channel.on("broadcast", { event: "members_changed" }, ({ payload }) => {
-          opts.onMembersChanged!(
-            payload as { type: "added" | "removed"; userIds: number[] },
-          );
-        });
-      }
-      channel.subscribe();
-    })
-    .catch((err) => {
-      console.warn("[realtime] Supabase client 載入失敗", err);
-    });
-
-  return () => {
-    cancelled = true;
-    cleanup?.();
-    cleanup = null;
-  };
+  const c = client();
+  if (!c) return () => {};
+  return c.subscribe((event: RealtimeEventName, data: unknown) => {
+    if (event === "resync") {
+      opts.onResync?.();
+      return;
+    }
+    const d = data as { conversation_id?: string } | null;
+    if (!d || d.conversation_id !== conversationId) return;
+    if (event === "new_message") opts.onNewMessage?.(data as ChatMessage);
+    else if (event === "members_changed") {
+      const { type, userIds } = data as { type: "added" | "removed"; userIds: number[] };
+      opts.onMembersChanged?.({ type, userIds });
+    }
+  });
 }
 
 /** 一次訂閱多個對話（給全域通知用）*/
 export function subscribeMany(
   conversationIds: string[],
   onMessage: NewMessageHandler,
+  onResync?: () => void,
 ): () => void {
-  const unsubs = conversationIds.map((id) =>
-    subscribeConversation(id, { onNewMessage: onMessage }),
-  );
-  return () => unsubs.forEach((u) => u());
+  const c = client();
+  if (!c) return () => {};
+  const ids = new Set(conversationIds);
+  return c.subscribe((event, data) => {
+    if (event === "resync") {
+      onResync?.();
+      return;
+    }
+    if (event !== "new_message") return;
+    const m = data as ChatMessage | null;
+    if (m && ids.has(m.conversation_id)) onMessage(m);
+  });
+}
+
+/** 本人的站內通知(new_notification);onResync = 重連後請重抓清單 */
+export function subscribeNotifications<T = unknown>(
+  onNotification: (n: T) => void,
+  onResync?: () => void,
+): () => void {
+  const c = client();
+  if (!c) return () => {};
+  return c.subscribe((event, data) => {
+    if (event === "resync") onResync?.();
+    else if (event === "new_notification") onNotification(data as T);
+  });
 }
