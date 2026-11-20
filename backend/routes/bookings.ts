@@ -18,7 +18,7 @@
 import express, { Request, Response, Router } from "express";
 import { startOfDay } from "date-fns/startOfDay";
 import { addDays } from "date-fns/addDays";
-import { supabaseAdmin } from "../config/supabase.js";
+import { badInputAsNull, db } from "../db/index.js";
 import { authenticateToken } from "../middleware/auth.js";
 import { requireCoachOrAdmin, getActiveCoach } from "../middleware/coachAuth.js";
 import {
@@ -39,13 +39,72 @@ import { createNotification } from "../utils/notifications.js";
 
 /** 取教練 user_id（給通知教練用） */
 async function getCoachUserId(coachId: number): Promise<number | null> {
-  const { data } = await supabaseAdmin
-    .from("coach_profile")
-    .select("user_id")
-    .eq("id", coachId)
-    .maybeSingle();
-  return data?.user_id || null;
+  // 原程式不看 error:查詢失敗 = 沒有教練 user_id(只影響「要不要通知教練」);保留同樣的降級(規範 §4.2 ①)
+  try {
+    const data = await db.maybeOne<{ user_id: number }>(
+      `SELECT user_id FROM coach_profile WHERE id = $1`,
+      [coachId],
+    );
+    return data?.user_id || null;
+  } catch {
+    return null;
+  }
 }
+
+// ===== SQL(具名常數;值一律 $n 參數)=====
+
+/** 多對一嵌入 course:courses(…)(外鍵 bookings.course_id → courses;§5.1) */
+const MY_BOOKINGS_SQL = `
+  SELECT b.id, b.start_at, b.end_at, b.status, b.user_note, b.coach_note, b.contact_email, b.contact_phone,
+         b.created_at, b.confirmed_at, b.cancelled_at, b.rejected_at, b.cancelled_by,
+         (SELECT to_jsonb(c) FROM (
+            SELECT courses.course_id, courses.course_title, courses.course_slug, courses.course_thumbnail_url
+              FROM courses WHERE courses.course_id = b.course_id
+          ) c) AS course
+    FROM bookings b
+   WHERE b.user_id = $1
+   ORDER BY b.start_at DESC`;
+
+/**
+ * 教練全部預約(原 bookings.ts:432)。KD-04:原本嵌入 users(…, name, …),雲端 users 沒有 name 欄 → 永遠 500;
+ * 改成 username AS name(沿用 chat.ts `name:username` 的慣例)。條件式 gte / lte → 可為 NULL 的參數(§7.1)。
+ */
+const COACH_ALL_SQL = `
+  SELECT b.id, b.start_at, b.end_at, b.status, b.user_note, b.coach_note, b.contact_email, b.contact_phone,
+         b.google_event_id, b.created_at, b.confirmed_at, b.cancelled_at, b.rejected_at, b.cancelled_by,
+         (SELECT to_jsonb(u) FROM (
+            SELECT users.user_id, users.username AS name, users.display_name, users.email, users.phone_number
+              FROM users WHERE users.user_id = b.user_id
+          ) u) AS "user",
+         (SELECT to_jsonb(c) FROM (
+            SELECT courses.course_id, courses.course_title, courses.course_slug
+              FROM courses WHERE courses.course_id = b.course_id
+          ) c) AS course
+    FROM bookings b
+   WHERE b.coach_id = $1
+     AND b.status = ANY($2::text[])
+     AND ($3::timestamptz IS NULL OR b.start_at >= $3)
+     AND ($4::timestamptz IS NULL OR b.start_at <= $4)
+   ORDER BY b.start_at ASC`;
+
+/** 教練待審(原 bookings.ts:465);KD-04 同上 */
+const COACH_PENDING_SQL = `
+  SELECT b.id, b.start_at, b.end_at, b.status, b.user_note, b.contact_email, b.contact_phone, b.created_at,
+         (SELECT to_jsonb(u) FROM (
+            SELECT users.user_id, users.username AS name, users.display_name, users.email
+              FROM users WHERE users.user_id = b.user_id
+          ) u) AS "user",
+         (SELECT to_jsonb(c) FROM (
+            SELECT courses.course_id, courses.course_title
+              FROM courses WHERE courses.course_id = b.course_id
+          ) c) AS course
+    FROM bookings b
+   WHERE b.coach_id = $1
+     AND b.status = 'pending'
+   ORDER BY b.start_at ASC`;
+
+/** 教練 Google 連線設定(取消 / 批准時同步 Google 用) */
+const COACH_GOOGLE_SQL = `SELECT google_calendar_id, google_refresh_token, timezone FROM coach_profile WHERE id = $1`;
 
 /** 把 ISO 時間格成 YYYY/MM/DD HH:mm（給通知 body 用） */
 function fmtBookingTime(iso: string): string {
@@ -69,21 +128,36 @@ async function loadCoachSettingsAndRules(): Promise<{
   const coach = await getActiveCoach();
   if (!coach) return null;
 
-  const { data: profile, error: pErr } = await supabaseAdmin
-    .from("coach_profile")
-    .select(
-      "id, timezone, default_slot_minutes, buffer_minutes, booking_notice_hours, booking_window_days, google_calendar_id, google_refresh_token",
-    )
-    .eq("id", coach.id)
-    .single();
-  if (pErr || !profile) return null;
+  const profile = await badInputAsNull(
+    db.maybeOne<{
+      id: number;
+      timezone: string;
+      default_slot_minutes: number;
+      buffer_minutes: number;
+      booking_notice_hours: number;
+      booking_window_days: number;
+      google_calendar_id: string;
+      google_refresh_token: string | null;
+    }>(
+      `SELECT id, timezone, default_slot_minutes, buffer_minutes, booking_notice_hours, booking_window_days,
+              google_calendar_id, google_refresh_token
+         FROM coach_profile
+        WHERE id = $1`,
+      [coach.id],
+    ),
+  );
+  if (!profile) return null;
 
-  const { data: rules, error: rErr } = await supabaseAdmin
-    .from("coach_availability_rules")
-    .select("weekday, start_time, end_time")
-    .eq("coach_id", coach.id)
-    .eq("is_active", true);
-  if (rErr) return null;
+  // 原程式 `if (rErr) return null`:查詢失敗 = 當作沒有教練設定
+  let rules: Array<{ weekday: number; start_time: string; end_time: string }>;
+  try {
+    rules = await db.many(
+      `SELECT weekday, start_time, end_time FROM coach_availability_rules WHERE coach_id = $1 AND is_active = true`,
+      [coach.id],
+    );
+  } catch {
+    return null;
+  }
 
   return {
     coachId: coach.id,
@@ -99,7 +173,7 @@ async function loadCoachSettingsAndRules(): Promise<{
       bookingNoticeHours: profile.booking_notice_hours,
       bookingWindowDays: profile.booking_window_days,
     },
-    rules: (rules || []).map((r) => ({
+    rules: rules.map((r) => ({
       weekday: r.weekday,
       // DB 回的 TIME 會是 'HH:mm:ss' 字串
       startTime: String(r.start_time).slice(0, 5),
@@ -115,21 +189,18 @@ async function loadBusyIntervals(
   to: Date,
 ): Promise<Interval[]> {
   // 1. 現有 pending/confirmed 預約
-  const { data: existing } = await supabaseAdmin
-    .from("bookings")
-    .select("start_at, end_at")
-    .eq("coach_id", coachId)
-    .in("status", ["pending", "confirmed"])
-    .gte("end_at", from.toISOString())
-    .lte("start_at", to.toISOString());
+  // 原程式不看 error(失敗 = 當作沒有忙碌區間 → 可能重複預約);改成讓錯誤往外丟 → 500(規範 §4.2 ②)
+  const existing = await db.many<{ start_at: string; end_at: string }>(
+    `SELECT start_at, end_at FROM bookings
+      WHERE coach_id = $1 AND status = ANY($2::text[]) AND end_at >= $3 AND start_at <= $4`,
+    [coachId, ["pending", "confirmed"], from.toISOString(), to.toISOString()],
+  );
 
   // 2. 休假
-  const { data: timeOff } = await supabaseAdmin
-    .from("coach_time_off")
-    .select("start_at, end_at")
-    .eq("coach_id", coachId)
-    .gte("end_at", from.toISOString())
-    .lte("start_at", to.toISOString());
+  const timeOff = await db.many<{ start_at: string; end_at: string }>(
+    `SELECT start_at, end_at FROM coach_time_off WHERE coach_id = $1 AND end_at >= $2 AND start_at <= $3`,
+    [coachId, from.toISOString(), to.toISOString()],
+  );
 
   // 3. Google busy（若已連結）
   const gBusy = await getCoachBusyIntervals(google, from, to);
@@ -140,8 +211,8 @@ async function loadBusyIntervals(
   });
 
   return [
-    ...(existing || []).map((b) => toInterval(b.start_at, b.end_at)),
-    ...(timeOff || []).map((t) => toInterval(t.start_at, t.end_at)),
+    ...existing.map((b) => toInterval(b.start_at, b.end_at)),
+    ...timeOff.map((t) => toInterval(t.start_at, t.end_at)),
     ...gBusy.map((g) => toInterval(g.start, g.end)),
   ];
 }
@@ -244,22 +315,22 @@ router.post(
         return;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("bookings")
-        .insert({
-          coach_id: ctx.coachId,
-          user_id: Number(userId),
-          course_id: courseId || null,
-          start_at: start.toISOString(),
-          end_at: end.toISOString(),
-          status: "pending",
-          user_note: userNote || "",
-          contact_email: contactEmail || "",
-          contact_phone: contactPhone || "",
-        })
-        .select()
-        .single();
-      if (error) throw error;
+      const data = await db.one<{ id: number }>(
+        `INSERT INTO bookings
+           (coach_id, user_id, course_id, start_at, end_at, status, user_note, contact_email, contact_phone)
+         VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8)
+         RETURNING *`,
+        [
+          ctx.coachId,
+          Number(userId),
+          courseId || null,
+          start.toISOString(),
+          end.toISOString(),
+          userNote || "",
+          contactEmail || "",
+          contactPhone || "",
+        ],
+      );
 
       // 通知教練：有新預約待審核
       const coachUserId = await getCoachUserId(ctx.coachId);
@@ -289,17 +360,8 @@ router.get(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const userId = req.user?.userId;
-      const { data, error } = await supabaseAdmin
-        .from("bookings")
-        .select(
-          `id, start_at, end_at, status, user_note, coach_note, contact_email, contact_phone,
-           created_at, confirmed_at, cancelled_at, rejected_at, cancelled_by,
-           course:courses(course_id, course_title, course_slug, course_thumbnail_url)`,
-        )
-        .eq("user_id", Number(userId))
-        .order("start_at", { ascending: false });
-      if (error) throw error;
-      res.json(data || []);
+      const rows = await db.many(MY_BOOKINGS_SQL, [Number(userId)]);
+      res.json(rows);
     } catch (err) {
       console.error("Get my bookings error:", err);
       res.status(500).json({ error: "取得預約失敗" });
@@ -317,11 +379,13 @@ router.post(
       const userId = req.user?.userId;
 
       // 先撈此預約驗證所有權 + 時間
-      const { data: booking } = await supabaseAdmin
-        .from("bookings")
-        .select("id, user_id, start_at, status, google_event_id, coach_id")
-        .eq("id", id)
-        .single();
+      // 原程式 single() 不看 error:0 列 / 壞 id(22P02)→ null → 404
+      const booking = await badInputAsNull(
+        db.maybeOne<{ id: number; user_id: number; start_at: string; status: string; google_event_id: string | null; coach_id: number }>(
+          `SELECT id, user_id, start_at, status, google_event_id, coach_id FROM bookings WHERE id = $1`,
+          [id],
+        ),
+      );
       if (!booking) {
         res.status(404).json({ error: "預約不存在" });
         return;
@@ -339,11 +403,10 @@ router.post(
 
       // confirmed 必須在 cancellation_hours 之前
       if (booking.status === "confirmed") {
-        const { data: profile } = await supabaseAdmin
-          .from("coach_profile")
-          .select("cancellation_hours")
-          .eq("id", booking.coach_id)
-          .single();
+        const profile = await db.maybeOne<{ cancellation_hours: number }>(
+          `SELECT cancellation_hours FROM coach_profile WHERE id = $1`,
+          [booking.coach_id],
+        );
         const cutoffHours = profile?.cancellation_hours ?? 24;
         const diffMs =
           new Date(booking.start_at).getTime() - Date.now();
@@ -359,11 +422,10 @@ router.post(
 
       // 若有 Google event，一起刪
       if (booking.google_event_id) {
-        const { data: profile } = await supabaseAdmin
-          .from("coach_profile")
-          .select("google_calendar_id, google_refresh_token, timezone")
-          .eq("id", booking.coach_id)
-          .single();
+        const profile = await db.maybeOne<{ google_calendar_id: string; google_refresh_token: string | null; timezone: string }>(
+          COACH_GOOGLE_SQL,
+          [booking.coach_id],
+        );
         if (profile) {
           await deleteCoachEvent(
             {
@@ -376,18 +438,13 @@ router.post(
         }
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("bookings")
-        .update({
-          status: "cancelled",
-          cancelled_at: new Date().toISOString(),
-          cancelled_by: "user",
-          google_event_id: null,
-        })
-        .eq("id", id)
-        .select()
-        .single();
-      if (error) throw error;
+      const data = await db.one(
+        `UPDATE bookings
+            SET status = 'cancelled', cancelled_at = $2, cancelled_by = 'user', google_event_id = NULL
+          WHERE id = $1
+          RETURNING *`,
+        [id, new Date().toISOString()],
+      );
 
       // 用戶取消 confirmed 預約 → 通知教練（你之前的需求）
       if (booking.status === "confirmed") {
@@ -429,24 +486,13 @@ router.get(
         ? statusFilter.split(",").filter(Boolean)
         : ["pending", "confirmed", "rejected", "cancelled", "completed"];
 
-      let q = supabaseAdmin
-        .from("bookings")
-        .select(
-          `id, start_at, end_at, status, user_note, coach_note, contact_email, contact_phone,
-           google_event_id, created_at, confirmed_at, cancelled_at, rejected_at, cancelled_by,
-           user:users(user_id, name, display_name, email, phone_number),
-           course:courses(course_id, course_title, course_slug)`,
-        )
-        .eq("coach_id", coachId)
-        .in("status", statuses)
-        .order("start_at", { ascending: true });
-
-      if (req.query.from) q = q.gte("start_at", String(req.query.from));
-      if (req.query.to) q = q.lte("start_at", String(req.query.to));
-
-      const { data, error } = await q;
-      if (error) throw error;
-      res.json(data || []);
+      const rows = await db.many(COACH_ALL_SQL, [
+        coachId,
+        statuses,
+        req.query.from ? String(req.query.from) : null,
+        req.query.to ? String(req.query.to) : null,
+      ]);
+      res.json(rows);
     } catch (err) {
       console.error("Get all bookings error:", err);
       res.status(500).json({ error: "取得預約失敗" });
@@ -462,18 +508,8 @@ router.get(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const coachId = req.coach!.id;
-      const { data, error } = await supabaseAdmin
-        .from("bookings")
-        .select(
-          `id, start_at, end_at, status, user_note, contact_email, contact_phone, created_at,
-           user:users(user_id, name, display_name, email),
-           course:courses(course_id, course_title)`,
-        )
-        .eq("coach_id", coachId)
-        .eq("status", "pending")
-        .order("start_at", { ascending: true });
-      if (error) throw error;
-      res.json(data || []);
+      const rows = await db.many(COACH_PENDING_SQL, [coachId]);
+      res.json(rows);
     } catch (err) {
       console.error("Get pending bookings error:", err);
       res.status(500).json({ error: "取得待審核預約失敗" });
@@ -492,13 +528,23 @@ router.post(
       const coachId = req.coach!.id;
       const { coachNote } = req.body;
 
-      const { data: booking } = await supabaseAdmin
-        .from("bookings")
-        .select(
-          "id, status, start_at, end_at, coach_id, user_id, contact_email, user_note, course_id",
-        )
-        .eq("id", id)
-        .single();
+      const booking = await badInputAsNull(
+        db.maybeOne<{
+          id: number;
+          status: string;
+          start_at: string;
+          end_at: string;
+          coach_id: number;
+          user_id: number;
+          contact_email: string | null;
+          user_note: string | null;
+          course_id: number | null;
+        }>(
+          `SELECT id, status, start_at, end_at, coach_id, user_id, contact_email, user_note, course_id
+             FROM bookings WHERE id = $1`,
+          [id],
+        ),
+      );
       if (!booking || Number(booking.coach_id) !== Number(coachId)) {
         res.status(404).json({ error: "預約不存在或非此教練" });
         return;
@@ -511,18 +557,22 @@ router.post(
       }
 
       // 拿教練 profile 建 Google event
-      const { data: profile } = await supabaseAdmin
-        .from("coach_profile")
-        .select("google_calendar_id, google_refresh_token, timezone, display_name")
-        .eq("id", coachId)
-        .single();
+      const profile = await db.maybeOne<{
+        google_calendar_id: string;
+        google_refresh_token: string | null;
+        timezone: string;
+        display_name: string;
+      }>(
+        `SELECT google_calendar_id, google_refresh_token, timezone, display_name FROM coach_profile WHERE id = $1`,
+        [coachId],
+      );
 
       // 取用戶名稱作為 summary
-      const { data: u } = await supabaseAdmin
-        .from("users")
-        .select("name, display_name, email")
-        .eq("user_id", booking.user_id)
-        .single();
+      // KD-04:原本選 users.name(雲端不存在)→ 永遠錯誤 → u = null → 名稱退回「用戶」;改成 username AS name
+      const u = await db.maybeOne<{ name?: string; display_name?: string; email?: string }>(
+        `SELECT username AS name, display_name, email FROM users WHERE user_id = $1`,
+        [booking.user_id],
+      );
       const attendeeName = u?.display_name || u?.name || u?.email || "用戶";
       const attendeeEmail = booking.contact_email || u?.email;
 
@@ -545,18 +595,13 @@ router.post(
         );
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("bookings")
-        .update({
-          status: "confirmed",
-          confirmed_at: new Date().toISOString(),
-          coach_note: coachNote || "",
-          google_event_id: googleEventId,
-        })
-        .eq("id", id)
-        .select()
-        .single();
-      if (error) throw error;
+      const data = await db.one(
+        `UPDATE bookings
+            SET status = 'confirmed', confirmed_at = $2, coach_note = $3, google_event_id = $4
+          WHERE id = $1
+          RETURNING *`,
+        [id, new Date().toISOString(), coachNote || "", googleEventId],
+      );
 
       // 通知用戶：預約已批准
       void createNotification({
@@ -587,11 +632,12 @@ router.post(
       const coachId = req.coach!.id;
       const { coachNote } = req.body;
 
-      const { data: booking } = await supabaseAdmin
-        .from("bookings")
-        .select("status, coach_id, user_id, start_at")
-        .eq("id", id)
-        .single();
+      const booking = await badInputAsNull(
+        db.maybeOne<{ status: string; coach_id: number; user_id: number; start_at: string }>(
+          `SELECT status, coach_id, user_id, start_at FROM bookings WHERE id = $1`,
+          [id],
+        ),
+      );
       if (!booking || Number(booking.coach_id) !== Number(coachId)) {
         res.status(404).json({ error: "預約不存在或非此教練" });
         return;
@@ -601,17 +647,10 @@ router.post(
         return;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("bookings")
-        .update({
-          status: "rejected",
-          rejected_at: new Date().toISOString(),
-          coach_note: coachNote || "",
-        })
-        .eq("id", id)
-        .select()
-        .single();
-      if (error) throw error;
+      const data = await db.one(
+        `UPDATE bookings SET status = 'rejected', rejected_at = $2, coach_note = $3 WHERE id = $1 RETURNING *`,
+        [id, new Date().toISOString(), coachNote || ""],
+      );
 
       // 通知用戶：被拒絕
       void createNotification({
@@ -644,11 +683,12 @@ router.post(
       const coachId = req.coach!.id;
       const { coachNote } = req.body;
 
-      const { data: booking } = await supabaseAdmin
-        .from("bookings")
-        .select("status, coach_id, user_id, start_at, google_event_id")
-        .eq("id", id)
-        .single();
+      const booking = await badInputAsNull(
+        db.maybeOne<{ status: string; coach_id: number; user_id: number; start_at: string; google_event_id: string | null }>(
+          `SELECT status, coach_id, user_id, start_at, google_event_id FROM bookings WHERE id = $1`,
+          [id],
+        ),
+      );
       if (!booking || Number(booking.coach_id) !== Number(coachId)) {
         res.status(404).json({ error: "預約不存在或非此教練" });
         return;
@@ -659,11 +699,10 @@ router.post(
       }
 
       if (booking.google_event_id) {
-        const { data: profile } = await supabaseAdmin
-          .from("coach_profile")
-          .select("google_calendar_id, google_refresh_token, timezone")
-          .eq("id", coachId)
-          .single();
+        const profile = await db.maybeOne<{ google_calendar_id: string; google_refresh_token: string | null; timezone: string }>(
+          COACH_GOOGLE_SQL,
+          [coachId],
+        );
         if (profile) {
           await deleteCoachEvent(
             {
@@ -676,19 +715,13 @@ router.post(
         }
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("bookings")
-        .update({
-          status: "cancelled",
-          cancelled_at: new Date().toISOString(),
-          cancelled_by: req.isAdmin ? "admin" : "coach",
-          coach_note: coachNote || "",
-          google_event_id: null,
-        })
-        .eq("id", id)
-        .select()
-        .single();
-      if (error) throw error;
+      const data = await db.one(
+        `UPDATE bookings
+            SET status = 'cancelled', cancelled_at = $2, cancelled_by = $3, coach_note = $4, google_event_id = NULL
+          WHERE id = $1
+          RETURNING *`,
+        [id, new Date().toISOString(), req.isAdmin ? "admin" : "coach", coachNote || ""],
+      );
 
       // 通知用戶：教練取消
       void createNotification({
