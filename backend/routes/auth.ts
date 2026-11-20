@@ -6,7 +6,7 @@
 import express, { Request, Response, Router } from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db, patchSet } from "../db/index.js";
 import { authenticateToken } from "../middleware/auth.js";
 import { authLimiter, oauthLimiter } from "../middleware/rateLimiter.js";
 import { logger } from "../utils/logger.js";
@@ -15,6 +15,34 @@ import { getOAuthStatus } from "../config/oauth.js";
 import { verifyExchangeToken } from "../utils/oauth.js";
 
 const router: Router = express.Router();
+
+/**
+ * 管理員白名單判斷(舊程式 `.single()` 不看 error:查不到 / 查詢失敗都 = 不是管理員)
+ * email 是 null(例如沒有 email 的 LINE 帳號)→ `email = NULL` 不會成立 → false(舊程式 `eq.null` 比字串 'null',同樣 0 列)
+ */
+async function isActiveAdminEmail(email: unknown): Promise<boolean> {
+  try {
+    const row = await db.maybeOne(
+      `SELECT * FROM admin_whitelist WHERE email = $1 AND is_active = true`,
+      [email ?? null],
+    );
+    return !!row;
+  } catch {
+    return false;
+  }
+}
+
+/** PUT /profile 可更新的欄位 */
+const PROFILE_PATCH_COLS = ["display_name", "avatar_url", "phone_number"] as const;
+
+/** 舊程式 `.single()` + `if (error || !data)`:0 列、多列、查詢錯誤一律當作「查不到」→ 回應碼與訊息不變 */
+async function maybeOneOrNull<T>(p: Promise<T | null>): Promise<T | null> {
+  try {
+    return await p;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * OAuth Code Exchange - 交換最小 JWT 為完整 auth token
@@ -43,28 +71,20 @@ router.post(
       }
 
       // 從資料庫查詢完整使用者資料
-      const { data: user, error: dbError } = await supabaseAdmin
-        .from("users")
-        .select("*")
-        .eq("user_id", userId)
-        .eq("is_active", true)
-        .is("deleted_at", null)
-        .single();
+      const user = await maybeOneOrNull(
+        db.maybeOne<Record<string, any>>(
+          `SELECT * FROM users WHERE user_id = $1 AND is_active = true AND deleted_at IS NULL`,
+          [userId],
+        ),
+      );
 
-      if (dbError || !user) {
+      if (!user) {
         res.status(401).json({ error: "使用者不存在" });
         return;
       }
 
       // 檢查管理員權限
-      const { data: adminCheck } = await supabaseAdmin
-        .from("admin_whitelist")
-        .select("*")
-        .eq("email", user.email)
-        .eq("is_active", true)
-        .single();
-
-      const isAdmin = !!adminCheck;
+      const isAdmin = await isActiveAdminEmail(user.email);
 
       // 產生正式 auth JWT（7 天）
       const authToken = jwt.sign(
@@ -144,20 +164,21 @@ router.get(
   authenticateToken,
   async (req: Request, res: Response): Promise<void> => {
     try {
-      const { data, error } = await supabaseAdmin
-        .from("user_social_accounts")
-        .select(
-          "social_account_id, provider, provider_email, provider_display_name, provider_avatar_url, created_at, last_login_at",
-        )
-        .eq("user_id", req.user?.userId);
-
-      if (error) {
-        logger.error("查詢社交帳號失敗", error as unknown as Error);
+      let data;
+      try {
+        data = await db.many(
+          `SELECT social_account_id, provider, provider_email, provider_display_name, provider_avatar_url, created_at, last_login_at
+             FROM user_social_accounts
+            WHERE user_id = $1`,
+          [req.user?.userId ?? null],
+        );
+      } catch (error) {
+        logger.error("查詢社交帳號失敗", error as Error);
         res.status(500).json({ error: "查詢失敗" });
         return;
       }
 
-      res.json({ socialAccounts: data || [] });
+      res.json({ socialAccounts: data });
     } catch (err) {
       logger.error("取得社交帳號例外", err as Error);
       res.status(500).json({ error: "伺服器錯誤" });
@@ -183,16 +204,14 @@ router.delete(
       }
 
       // 檢查使用者是否有密碼（避免解綁後無法登入）
-      const { data: user } = await supabaseAdmin
-        .from("users")
-        .select("password_hash")
-        .eq("user_id", userId)
-        .single();
+      // 舊程式兩條都不看 error:查不到 / 失敗 = 沒密碼 / 沒有其他社群帳號(→ 拒絕解綁,偏安全)
+      const user = await maybeOneOrNull(
+        db.maybeOne<{ password_hash: string | null }>(`SELECT password_hash FROM users WHERE user_id = $1`, [userId ?? null]),
+      );
 
-      const { data: socialAccounts } = await supabaseAdmin
-        .from("user_social_accounts")
-        .select("provider")
-        .eq("user_id", userId);
+      const socialAccounts = await db
+        .many<{ provider: string }>(`SELECT provider FROM user_social_accounts WHERE user_id = $1`, [userId ?? null])
+        .catch(() => null);
 
       const hasPassword = user?.password_hash && user.password_hash.length > 0;
       const otherSocialCount =
@@ -208,14 +227,10 @@ router.delete(
         return;
       }
 
-      const { error } = await supabaseAdmin
-        .from("user_social_accounts")
-        .delete()
-        .eq("user_id", userId)
-        .eq("provider", provider);
-
-      if (error) {
-        logger.error("解除社交帳號綁定失敗", error as unknown as Error);
+      try {
+        await db.query(`DELETE FROM user_social_accounts WHERE user_id = $1 AND provider = $2`, [userId ?? null, provider]);
+      } catch (error) {
+        logger.error("解除社交帳號綁定失敗", error as Error);
         res.status(500).json({ error: "解除綁定失敗" });
         return;
       }
@@ -248,11 +263,8 @@ router.post(
       }
 
       // 檢查 email 是否已存在
-      const { data: existingUser } = await supabaseAdmin
-        .from("users")
-        .select("email")
-        .eq("email", email)
-        .single();
+      // 舊程式 `.single()` 不看 error:查不到 / 失敗都繼續(唯一性最後仍由 UNIQUE 約束把關)
+      const existingUser = await maybeOneOrNull(db.maybeOne(`SELECT email FROM users WHERE email = $1`, [email]));
 
       if (existingUser) {
         res.status(400).json({ error: "此 Email 已被註冊" });
@@ -260,11 +272,9 @@ router.post(
       }
 
       // 檢查 username 是否已存在
-      const { data: existingUsername } = await supabaseAdmin
-        .from("users")
-        .select("username")
-        .eq("username", username)
-        .single();
+      const existingUsername = await maybeOneOrNull(
+        db.maybeOne(`SELECT username FROM users WHERE username = $1`, [username]),
+      );
 
       if (existingUsername) {
         res.status(400).json({ error: "此使用者名稱已被使用" });
@@ -275,20 +285,16 @@ router.post(
       const passwordHash = await bcrypt.hash(password, 10);
 
       // 建立使用者
-      const { data: newUser, error } = await supabaseAdmin
-        .from("users")
-        .insert({
-          username,
-          email,
-          password_hash: passwordHash,
-          display_name: displayName || username,
-          phone_number: phoneNumber || null,
+      let newUser: Record<string, any>;
+      try {
+        newUser = await db.one(
+          `INSERT INTO users (username, email, password_hash, display_name, phone_number)
+           VALUES ($1, $2, $3, $4, $5)
+           RETURNING *`,
           // 註：users.sex 欄位已於 migration 025 移除，這裡不可再帶（會 42703 導致註冊失敗）
-        })
-        .select()
-        .single();
-
-      if (error || !newUser) {
+          [username, email, passwordHash, displayName || username, phoneNumber || null],
+        );
+      } catch (error) {
         logger.error("註冊失敗", error as Error, { email });
         res.status(500).json({ error: "註冊失敗" });
         return;
@@ -296,10 +302,7 @@ router.post(
 
       // 為新使用者建立所有課程的售價可見性記錄（預設 false）
       try {
-        const { data: allCourses } = await supabaseAdmin
-          .from("courses")
-          .select("course_id")
-          .is("deleted_at", null);
+        const allCourses = await db.many<{ course_id: number }>(`SELECT course_id FROM courses WHERE deleted_at IS NULL`);
 
         if (allCourses && allCourses.length > 0) {
           const rows = allCourses.map((c: { course_id: number }) => ({
@@ -307,21 +310,21 @@ router.post(
             course_id: c.course_id,
             show_price: false,
           }));
-          await supabaseAdmin
-            .from("user_course_price_visibility")
-            .upsert(rows, { onConflict: "user_id,course_id" });
+          await db.query(
+            `INSERT INTO user_course_price_visibility (user_id, course_id, show_price)
+             SELECT user_id, course_id, show_price
+               FROM json_populate_recordset(null::user_course_price_visibility, $1::json)
+             ON CONFLICT (user_id, course_id) DO UPDATE
+               SET user_id = EXCLUDED.user_id, course_id = EXCLUDED.course_id, show_price = EXCLUDED.show_price`,
+            [db.json(rows)],
+          );
         }
       } catch (visErr) {
         logger.error("建立售價可見性記錄失敗", visErr as Error);
       }
 
       // 檢查是否為管理員
-      const { data: adminCheck } = await supabaseAdmin
-        .from("admin_whitelist")
-        .select("*")
-        .eq("email", email)
-        .eq("is_active", true)
-        .single();
+      const adminCheck = await isActiveAdminEmail(email);
 
       // 產生 JWT
       const token = jwt.sign(
@@ -389,15 +392,14 @@ router.post(
       }
 
       // 查詢使用者
-      const { data: user, error } = await supabaseAdmin
-        .from("users")
-        .select("*")
-        .eq("email", email)
-        .eq("is_active", true)
-        .is("deleted_at", null)
-        .single();
+      const user = await maybeOneOrNull(
+        db.maybeOne<Record<string, any>>(
+          `SELECT * FROM users WHERE email = $1 AND is_active = true AND deleted_at IS NULL`,
+          [email],
+        ),
+      );
 
-      if (error || !user) {
+      if (!user) {
         logger.warn("登入失敗 - 使用者不存在", { email });
         res.status(401).json({ error: "Email 或密碼錯誤" });
         return;
@@ -412,18 +414,13 @@ router.post(
       }
 
       // 更新最後登入時間
-      await supabaseAdmin
-        .from("users")
-        .update({ last_login_at: new Date().toISOString() })
-        .eq("user_id", user.user_id);
+      // 舊程式不看 error:更新失敗不影響登入
+      await db
+        .query(`UPDATE users SET last_login_at = $2 WHERE user_id = $1`, [user.user_id, new Date().toISOString()])
+        .catch(() => undefined);
 
       // 檢查是否為管理員
-      const { data: adminCheck } = await supabaseAdmin
-        .from("admin_whitelist")
-        .select("*")
-        .eq("email", email)
-        .eq("is_active", true)
-        .single();
+      const adminCheck = await isActiveAdminEmail(email);
 
       // 產生 JWT
       const token = jwt.sign(
@@ -502,28 +499,21 @@ router.get(
   authenticateToken,
   async (req: Request, res: Response): Promise<void> => {
     try {
-      const { data: user, error } = await supabaseAdmin
-        .from("users")
-        .select(
-          "user_id, username, email, display_name, avatar_url, avatar_base64, phone_number, created_at",
-        )
-        .eq("user_id", req.user?.userId)
-        .single();
+      const user = await maybeOneOrNull(
+        db.maybeOne<Record<string, any>>(
+          `SELECT user_id, username, email, display_name, avatar_url, avatar_base64, phone_number, created_at
+             FROM users WHERE user_id = $1`,
+          [req.user?.userId ?? null],
+        ),
+      );
 
-      if (error || !user) {
+      if (!user) {
         res.status(404).json({ error: "使用者不存在" });
         return;
       }
 
       // 檢查是否為管理員
-      const { data: adminCheck } = await supabaseAdmin
-        .from("admin_whitelist")
-        .select("*")
-        .eq("email", user.email)
-        .eq("is_active", true)
-        .single();
-
-      const isAdmin = !!adminCheck;
+      const isAdmin = await isActiveAdminEmail(user.email);
 
       // 重新簽發 token（讓前端頁面重整後可恢復 Bearer token）
       const freshToken = jwt.sign(
@@ -572,19 +562,25 @@ router.put(
     try {
       const { displayName, avatarUrl, phoneNumber } = req.body;
 
-      const { data, error } = await supabaseAdmin
-        .from("users")
-        .update({
-          display_name: displayName,
-          avatar_url: avatarUrl,
-          phone_number: phoneNumber,
-        })
-        .eq("user_id", req.user?.userId)
-        // 明確欄位白名單：絕不回傳 password_hash / auth_provider / deleted_at 等敏感欄
-        .select(
-          "user_id, username, email, display_name, avatar_url, phone_number, email_verified",
-        )
-        .single();
+      // undefined 的欄位不更新(= supabase-js 丟掉 undefined);三個都沒給 = 空 PATCH → 舊程式 PGRST116 → 「更新失敗」
+      let data;
+      let error: unknown = null;
+      try {
+        const set = patchSet(
+          { display_name: displayName, avatar_url: avatarUrl, phone_number: phoneNumber },
+          PROFILE_PATCH_COLS,
+          2,
+        );
+        if (!set) throw new Error("更新個人資料:沒有任何欄位");
+        data = await db.one(
+          `UPDATE users SET ${set.sql} WHERE user_id = $1
+           -- 明確欄位白名單：絕不回傳 password_hash / auth_provider / deleted_at 等敏感欄
+           RETURNING user_id, username, email, display_name, avatar_url, phone_number, email_verified`,
+          [req.user?.userId ?? null, ...set.values],
+        );
+      } catch (e) {
+        error = e;
+      }
 
       if (error) {
         logger.error("更新個人資料失敗", error as Error, {
