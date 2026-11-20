@@ -6,7 +6,7 @@
  */
 
 import express, { Request, Response, Router } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db } from "../db/index.js";
 import { authenticateToken } from "../middleware/auth.js";
 
 const router: Router = express.Router();
@@ -28,14 +28,13 @@ router.post(
     try {
       const userId = Number(req.user?.userId);
       const now = new Date().toISOString();
-      // upsert
-      const { error } = await supabaseAdmin
-        .from("user_presence")
-        .upsert(
-          { user_id: userId, last_seen_at: now, status: "online" },
-          { onConflict: "user_id" },
-        );
-      if (error) throw error;
+      // upsert(onConflict user_id;DO UPDATE SET = 原物件給的每一欄,規範 §6.3)
+      await db.query(
+        `INSERT INTO user_presence (user_id, last_seen_at, status) VALUES ($1, $2, 'online')
+         ON CONFLICT (user_id) DO UPDATE
+           SET user_id = EXCLUDED.user_id, last_seen_at = EXCLUDED.last_seen_at, status = EXCLUDED.status`,
+        [userId, now],
+      );
       res.json({ ok: true, last_seen_at: now });
     } catch (err) {
       console.error("heartbeat error:", err);
@@ -58,10 +57,17 @@ router.get(
         res.json([]);
         return;
       }
-      const { data } = await supabaseAdmin
-        .from("user_presence")
-        .select("user_id, last_seen_at")
-        .in("user_id", ids);
+      // 原程式不看 error(查詢失敗 → data = null → 全部當成沒紀錄);保留同樣的降級(規範 §4.2 ①),
+      // 例如 userIds=1.5 → int 轉換 22P02 → 全部 offline
+      let data: Array<{ user_id: number; last_seen_at: string }> = [];
+      try {
+        data = await db.many<{ user_id: number; last_seen_at: string }>(
+          `SELECT user_id, last_seen_at FROM user_presence WHERE user_id = ANY($1::int[])`,
+          [ids],
+        );
+      } catch (e) {
+        console.error("get presence query error:", e instanceof Error ? e.message : String(e));
+      }
 
       // 補沒紀錄的人
       const map = new Map<number, string>();
