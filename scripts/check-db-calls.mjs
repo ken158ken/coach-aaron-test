@@ -18,6 +18,10 @@
  *   node scripts/check-db-calls.mjs --json          # 機器可讀(給分工表 / CI)
  *   node scripts/check-db-calls.mjs --chains FILE   # 列出某檔每一條查詢鏈(行號、表、方法、select 字串)
  *   node scripts/check-db-calls.mjs --strict        # 有任何殘留 from() 鏈或安全問題就 exit 1(全部改完後當 CI 用)
+ *   CHECK_DB_PREPARE_URL=postgres://… node scripts/check-db-calls.mjs --prepare
+ *                                                   # schema 靜態檢查:把每條能靜態還原的 SQL 在該庫 PREPARE 一次
+ *                                                   # (表 / 欄位 / 函式 / 型別不存在 → 列為問題,exit 1)。只 PREPARE、不執行;
+ *                                                   # 用於「真資料載入的純 PG 庫」(migration/realdata-contract.sh check-db)或對照環境 cand
  *
  * 安全檢查有問題一律 exit 1(不論 --strict)。
  */
@@ -306,6 +310,114 @@ const apiDir = join(ROOT, "api");
 const apiJs = existsSync(apiDir) ? readdirSync(apiDir).filter((n) => n.endsWith(".js")).map((n) => join(apiDir, n)) : [];
 const files = [...walk(join(ROOT, "backend")).filter((p) => !p.includes(`${join("backend", "db")}/`) && !p.includes("/__contract__/")), ...apiJs];
 const results = files.map((f) => scanFile(f));
+
+if (args.includes("--prepare")) {
+  await prepareAll(files);
+  process.exit(process.exitCode ?? 0);
+}
+
+/**
+ * --prepare:靜態還原每個 db 呼叫的 SQL 文字(字面、檔內全大寫常數、三元的兩個分支),逐條 PREPARE。
+ * 含白名單工具插值(sqlIdent / orderBy / patchSet …)或 import 進來的常數 → 無法靜態還原,列為「略過」並計數。
+ */
+async function prepareAll(fileList) {
+  const url = process.env.CHECK_DB_PREPARE_URL;
+  if (!url) { console.error("--prepare 需要環境變數 CHECK_DB_PREPARE_URL"); process.exit(2); }
+  const pg = require("pg");
+  const client = new pg.Client({ connectionString: url, options: "-c TimeZone=UTC" });
+  await client.connect();
+  const stats = { prepared: 0, typeUnknown: 0, notPreparable: 0, skipped: 0, problems: 0 };
+  const skippedWhy = new Map();
+  const problems = [];
+  let seq = 0;
+  for (const path of fileList) {
+    const src = readFileSync(path, "utf8");
+    const sf = ts.createSourceFile(path, src, ts.ScriptTarget.ES2022, true, /\.c?js$/.test(path) ? ts.ScriptKind.JS : ts.ScriptKind.TS);
+    collectDecls(sf);
+    const rel = relative(ROOT, path);
+    const line = (n) => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+    /** 還原成 SQL 文字的所有可能(三元 → 多個);無法還原 → { skip: 理由 } */
+    const resolve = (node, depth = 0) => {
+      if (depth > 8) return { skip: "巢狀太深" };
+      if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return { texts: [node.text] };
+      if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression?.(node)) return resolve(node.expression, depth + 1);
+      if (ts.isConditionalExpression(node)) {
+        const a = resolve(node.whenTrue, depth + 1), b = resolve(node.whenFalse, depth + 1);
+        if (a.skip || b.skip) return { skip: a.skip ?? b.skip };
+        return { texts: [...a.texts, ...b.texts] };
+      }
+      if (ts.isIdentifier(node)) {
+        const inits = DECLS.get(node.text);
+        if (!inits || inits.length !== 1 || !inits[0]) return { skip: "import 進來或非 const 的常數" };
+        return resolve(inits[0], depth + 1);
+      }
+      // 檔內 const 物件常數:OBJ.key → 該屬性;OBJ[key] → 每個屬性值都試(set.sql 之類的 patchSet 結果 → 略過)
+      if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+        const base = node.expression;
+        const inits = ts.isIdentifier(base) ? DECLS.get(base.text) : null;
+        let obj = inits && inits.length === 1 ? inits[0] : null;
+        while (obj && (ts.isAsExpression(obj) || ts.isSatisfiesExpression?.(obj) || ts.isParenthesizedExpression(obj))) obj = obj.expression;
+        if (!obj || !ts.isObjectLiteralExpression(obj)) return { skip: "查表 / 屬性插值(不是檔內 const 物件常數)" };
+        const props = obj.properties.filter((pp) => ts.isPropertyAssignment(pp));
+        const pick = ts.isPropertyAccessExpression(node) ? props.filter((pp) => pp.name.getText(sf).replace(/["']/g, "") === node.name.text) : props;
+        if (!pick.length) return { skip: "查表的鍵找不到" };
+        const rs = pick.map((pp) => resolve(pp.initializer, depth + 1));
+        const bad = rs.find((x) => x.skip); if (bad) return bad;
+        return { texts: rs.flatMap((x) => x.texts) };
+      }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+        const a = resolve(node.left, depth + 1), b = resolve(node.right, depth + 1);
+        if (a.skip || b.skip) return { skip: a.skip ?? b.skip };
+        return { texts: a.texts.flatMap((x) => b.texts.map((y) => x + y)) };
+      }
+      if (ts.isTemplateExpression(node)) {
+        let acc = [node.head.text];
+        for (const span of node.templateSpans) {
+          const e = span.expression;
+          if (ts.isCallExpression(e)) return { skip: "白名單工具插值(sqlIdent / orderBy / patchSet …)" };
+          const r = resolve(e, depth + 1);
+          if (r.skip) return r;
+          acc = acc.flatMap((x) => r.texts.map((y) => x + y + span.literal.text));
+          if (acc.length > 16) return { skip: "組合太多" };
+        }
+        return { texts: acc };
+      }
+      return { skip: "無法靜態還原的 SQL 參數" };
+    };
+    const visit = async (node) => {
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+        const pa = node.expression;
+        if (DB_METHODS.has(pa.name.text) && ts.isIdentifier(pa.expression) && (DB_RECEIVER.test(pa.expression.text) || TX_PARAMS.has(pa.expression.text)) && node.arguments[0]) {
+          const r = resolve(node.arguments[0]);
+          if (r.skip) { stats.skipped++; skippedWhy.set(r.skip, (skippedWhy.get(r.skip) ?? 0) + 1); }
+          else {
+            for (const sql of r.texts) {
+              const head = sql.trim().replace(/^\(+/, "").split(/\s+/)[0].toUpperCase();
+              if (!["SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "VALUES", "MERGE", "TABLE"].includes(head)) { stats.notPreparable++; continue; }
+              const name = `chk_${++seq}`;
+              try {
+                await client.query("BEGIN");
+                await client.query(`PREPARE ${name} AS ${sql}`);
+                stats.prepared++;
+              } catch (e) {
+                if (e.code === "42P18") stats.typeUnknown++; // 參數型別無法推斷(不是 schema 問題)
+                else { stats.problems++; problems.push(`${rel}:${line(node)}  ${e.code} ${e.message}`); }
+              } finally { await client.query("ROLLBACK"); }
+            }
+          }
+        }
+      }
+      for (const ch of node.getChildren(sf)) await visit(ch);
+    };
+    await visit(sf);
+  }
+  await client.end();
+  console.log("== schema 靜態檢查(PREPARE)==");
+  console.log(`PREPARE 成功 ${stats.prepared}、參數型別無法推斷 ${stats.typeUnknown}(42P18,非 schema 問題)、非 DML 語句 ${stats.notPreparable}、無法靜態還原而略過 ${stats.skipped}、問題 ${stats.problems}`);
+  for (const [k, v] of skippedWhy) console.log(`  略過:${k} ×${v}`);
+  for (const p of problems) console.log(`✗ ${p}`);
+  if (stats.problems) process.exitCode = 1;
+}
 
 if (chainsFile) {
   const r = results.find((x) => x.file === chainsFile || x.file.endsWith(chainsFile));

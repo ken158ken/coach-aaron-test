@@ -22,8 +22,20 @@ export const IDENTITIES = {
 } as const;
 export type Identity = keyof typeof IDENTITIES;
 
+/** token 的 payload(與 routes/auth.ts 簽的同形狀) */
+export interface IdentityPayload { userId: number; username: string | null; email: string | null; displayName: string | null; isAdmin: boolean }
+
+/**
+ * 真資料唯讀對照(`--real`):身分換成資料庫裡實際存在的使用者(realdata/cases.ts 執行時查出,不寫進程式碼)。
+ * 沒設定時用上面的假身分。
+ */
+let identityOverride: Partial<Record<Identity, IdentityPayload | null>> | null = null;
+export function setIdentityOverride(m: Partial<Record<Identity, IdentityPayload | null>> | null): void {
+  identityOverride = m;
+}
+
 export function tokenFor(who: Identity, secret: string): string | null {
-  const p = IDENTITIES[who];
+  const p = identityOverride && who in identityOverride ? identityOverride[who] : IDENTITIES[who];
   if (!p) return null;
   // 與 routes/auth.ts 簽的 payload 同形狀;runner 每個案例簽一次,同一個 token 送兩邊
   return jwt.sign({ ...p }, secret, { expiresIn: "7d" });
