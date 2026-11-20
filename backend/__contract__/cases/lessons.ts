@@ -48,6 +48,10 @@ export default defineCases("lessons", [
   { name: "新增 缺 title → 400", as: "admin", method: "POST", path: "/api/lessons", body: { loom_url: LOOM_A }, write: true, expectStatus: 400 },
   { name: "新增 loom_url 解析失敗 → 400", as: "admin", method: "POST", path: "/api/lessons", body: { title: "x", loom_url: "https://example.test/v" }, write: true, expectStatus: 400 },
   { name: "新增 縮圖網址不合法 → 400", as: "admin", method: "POST", path: "/api/lessons", body: { title: "x", loom_url: LOOM_A, thumbnail_url: "https://evil.example.test/a.jpg" }, write: true, expectStatus: 400 },
+  {
+    name: "新增 loom_id 重複(唯一索引,fixture 3001)→ 500", as: "admin", method: "POST", path: "/api/lessons", write: true, expectStatus: 500,
+    body: { title: "重複", loom_url: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", duration_seconds: 5, thumbnail_url: "https://res.cloudinary.com/a.jpg" },
+  },
   { name: "新增 會員 → 403", as: "member", method: "POST", path: "/api/lessons", body: { title: "x", loom_url: LOOM_A }, write: true, expectStatus: 403 },
 
   // ---- 更新 ----
@@ -66,6 +70,10 @@ export default defineCases("lessons", [
   { name: "更新 不存在 → 500", as: "admin", method: "PUT", path: "/api/lessons/9999", body: { title: "x" }, write: true, expectStatus: 500 },
   { name: "更新 空本體 → 500", as: "admin", method: "PUT", path: "/api/lessons/2", body: {}, write: true, expectStatus: 500 },
   { name: "更新 loom_url 解析失敗 → 400", as: "admin", method: "PUT", path: "/api/lessons/2", body: { loom_url: "nope" }, write: true, expectStatus: 400 },
+  { name: "更新 換成別支影片的 loom_url(唯一索引)→ 500", as: "admin", method: "PUT", path: "/api/lessons/2",
+    body: { loom_url: "https://www.loom.com/share/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", thumbnail_url: "https://res.cloudinary.com/q.jpg" }, write: true, expectStatus: 500 },
+  { name: "詳情 fixture 3001(view_count 0 → 1)", method: "GET", path: "/api/lessons/3001", write: true,
+    knownDiff: { id: "KD-G3-01", reason: "同上:舊程式的 view_count 累加從未送出" } },
   { name: "更新 id 0 → 400", as: "admin", method: "PUT", path: "/api/lessons/0", body: { title: "x" }, write: true, expectStatus: 400 },
 
   // ---- 刪除 ----
