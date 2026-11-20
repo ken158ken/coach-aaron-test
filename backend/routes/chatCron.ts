@@ -13,7 +13,8 @@
  */
 
 import express, { Request, Response, Router } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { supabaseAdmin } from "../config/supabase.js"; // 只用 Storage(remove),W5 另行處理
+import { db } from "../db/index.js";
 import { logger } from "../utils/logger.js";
 import { IMAGE_BUCKETS } from "../utils/imageStorage.js";
 
@@ -38,14 +39,14 @@ router.get(
       const now = new Date().toISOString();
 
       // 1. 找過期訊息
-      const { data: expired, error: qErr } = await supabaseAdmin
-        .from("chat_messages")
-        .select("id, image_path")
-        .lt("expires_at", now);
-      if (qErr) throw qErr;
+      // LIMIT 1000:保留 PostgREST 預設上限(規範 §3.6,chat_messages 會一直長)
+      const expired = await db.many<{ id: number; image_path: string | null }>(
+        `SELECT id, image_path FROM chat_messages WHERE expires_at < $1 LIMIT 1000`,
+        [now],
+      );
 
-      const total = expired?.length || 0;
-      const paths = (expired || [])
+      const total = expired.length;
+      const paths = expired
         .map((m) => m.image_path)
         .filter((p): p is string => !!p);
 
@@ -67,20 +68,13 @@ router.get(
       }
 
       // 3. 刪 DB row
-      const { error: delErr } = await supabaseAdmin
-        .from("chat_messages")
-        .delete()
-        .lt("expires_at", now);
-      if (delErr) throw delErr;
+      await db.query(`DELETE FROM chat_messages WHERE expires_at < $1`, [now]);
 
       // 4. 清過期通知（順便處理，省一條 cron 名額）
       let deletedNotifs = 0;
       try {
-        const { count } = await supabaseAdmin
-          .from("notifications")
-          .delete({ count: "exact" })
-          .lt("expires_at", now);
-        deletedNotifs = count || 0;
+        const { rowCount } = await db.query(`DELETE FROM notifications WHERE expires_at < $1`, [now]);
+        deletedNotifs = rowCount || 0;
       } catch (err) {
         logger.warn("notifications 清理失敗", {
           error: (err as Error)?.message,
@@ -95,21 +89,21 @@ router.get(
         ).toISOString();
 
         // 取得超過 7 天的對話 ID
-        const { data: oldConvs, error: oldConvErr } = await supabaseAdmin
-          .from("chat_conversations")
-          .select("id")
-          .lt("created_at", sevenDaysAgo);
-        if (oldConvErr) throw oldConvErr;
+        const oldConvs = await db.many<{ id: string }>(
+          `SELECT id FROM chat_conversations WHERE created_at < $1`,
+          [sevenDaysAgo],
+        );
 
         if (oldConvs && oldConvs.length > 0) {
           const oldIds = oldConvs.map((c) => c.id);
 
           // 找出其中有訊息的對話（僅選 distinct conversation_id）
-          const { data: convWithMsgs, error: msgErr } = await supabaseAdmin
-            .from("chat_messages")
-            .select("conversation_id")
-            .in("conversation_id", oldIds);
-          if (msgErr) throw msgErr;
+          // DISTINCT、不加 LIMIT(KD-06):原本逐列撈、被 PostgREST 截在 1000 列 → 舊對話訊息多於 1000 則時,
+          // 後面的對話會被誤判成「空對話」連訊息一起刪掉(FK CASCADE)。只用來建 Set,DISTINCT 結果相同。
+          const convWithMsgs = await db.many<{ conversation_id: string }>(
+            `SELECT DISTINCT conversation_id FROM chat_messages WHERE conversation_id = ANY($1::uuid[])`,
+            [oldIds],
+          );
 
           const hasMessages = new Set(
             (convWithMsgs || []).map((m) => m.conversation_id)
@@ -118,16 +112,13 @@ router.get(
 
           if (emptyIds.length > 0) {
             // 先刪 participants（FK 約束）
-            await supabaseAdmin
-              .from("chat_participants")
-              .delete()
-              .in("conversation_id", emptyIds);
+            await db.query(`DELETE FROM chat_participants WHERE conversation_id = ANY($1::uuid[])`, [emptyIds]);
 
             // 再刪對話
-            const { count: convCount } = await supabaseAdmin
-              .from("chat_conversations")
-              .delete({ count: "exact" })
-              .in("id", emptyIds);
+            const { rowCount: convCount } = await db.query(
+              `DELETE FROM chat_conversations WHERE id = ANY($1::uuid[])`,
+              [emptyIds],
+            );
             deletedEmptyConvs = convCount || emptyIds.length;
           }
         }
@@ -138,10 +129,7 @@ router.get(
       // 6. 清除過期悄悄話（30天）
       let deletedWhispers = 0;
       try {
-        const { count: wCount } = await supabaseAdmin
-          .from("whispers")
-          .delete({ count: "exact" })
-          .lt("expires_at", now);
+        const { rowCount: wCount } = await db.query(`DELETE FROM whispers WHERE expires_at < $1`, [now]);
         deletedWhispers = wCount || 0;
       } catch (err) {
         logger.warn("悄悄話清理失敗", { error: (err as Error)?.message });
