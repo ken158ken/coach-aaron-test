@@ -1,10 +1,10 @@
 /**
  * routes/videos.ts(G3 改寫:13 條查詢;8 個端點)
- * Storage(縮圖 move / remove / upload / getPublicUrl)原樣留著、經假閘道記錄。
- * 限制:本站 Storage 公開網址含 SUPABASE_URL,OLD / NEW 的假閘道埠不同 → 同一個請求本體無法同時是兩邊的「本站暫存網址」,
- * 所以縮圖只測得到「外部網址直接存」與「清空」兩條路徑;upload-thumbnail 成功路徑檔名含時間戳 + 亂數 → 只測錯誤分支。
+ * W6:縮圖改成本機檔案(storage/mediaStore.ts)。案例本體用 @@MEDIA@@ 寫「本站暫存網址」(runner 換成各邊的前綴),
+ * upload-thumbnail 成功、temp → {id}.webp(move;目的已存在先刪)、只換 ?v= 都有案例;檔案系統最終狀態逐檔比。
  */
 import { defineCases } from "../lib/define.js";
+import { PNG_A, PNG_B, PNG_C, PNG_D, png, dataUrl, SEED } from "../lib/mediaFixtures.js";
 
 const EXT = "https://img.example.test/thumb.jpg";
 
@@ -69,4 +69,18 @@ export default defineCases("videos", [
   { name: "刪除影片(連縮圖)", as: "admin", method: "DELETE", path: "/api/videos/6", write: true },
   { name: "刪除影片 不存在(0 列仍成功)", as: "admin", method: "DELETE", path: "/api/videos/99999", write: true },
   { name: "刪除影片 id 格式錯 → 500", as: "admin", method: "DELETE", path: "/api/videos/abc", write: true, expectStatus: 500 },
+
+  // ── W6:縮圖上傳(temp_{ts}_{rand}.webp)與 temp → {video_id}.webp(move;目的已存在先刪)──
+  { name: "W6 上傳縮圖 成功", as: "admin", method: "POST", path: "/api/videos/upload-thumbnail", write: true, body: { image: dataUrl(PNG_A) } },
+  { name: "W6 批量新增 一筆帶本站暫存縮圖(move 成 {id}.webp + ?v=)", as: "admin", method: "POST", path: "/api/videos/batch", write: true,
+    body: { videos: [{ title: "有縮圖", url: "https://instagram.example.test/p/w6", thumbnail: `@@MEDIA@@${SEED.videoTemp1}` },
+                     { title: "外部縮圖", url: "https://instagram.example.test/p/w6b", thumbnail: EXT }] } },
+  { name: "W6 批量新增 暫存縮圖不存在(move 失敗 → 縮圖留空)", as: "admin", method: "POST", path: "/api/videos/batch", write: true,
+    body: { videos: [{ title: "壞縮圖", url: "https://instagram.example.test/p/w6c", thumbnail: "@@MEDIA@@thumbnails/temp_1700000000009_nope00.webp" }] } },
+  { name: "W6 新增影片 本站暫存縮圖", as: "admin", method: "POST", path: "/api/videos", write: true,
+    body: { title: "單筆縮圖", url: "https://youtube.example.test/w6", thumbnail: `@@MEDIA@@${SEED.videoTemp2}` } },
+  { name: "W6 更新影片 換成本站暫存縮圖(既有 2.webp 先刪再 move)", as: "admin", method: "PUT", path: "/api/videos/2", write: true,
+    body: { thumbnail: `@@MEDIA@@${SEED.videoTemp1}` } },
+  { name: "W6 更新影片 已是最終檔名 → 只換 ?v=", as: "admin", method: "PUT", path: "/api/videos/1", write: true,
+    body: { thumbnail: "@@MEDIA@@thumbnails/1.webp?v=1700000000000" } },
 ]);

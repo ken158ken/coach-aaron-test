@@ -8,6 +8,7 @@ import { spawn, type ChildProcess, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, openSync, symlinkSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_DIR, DEV_DIR, devEnv } from "./devenv.js";
+import { CONTRACT_SUPABASE_HOST, OLD_SUPABASE_URL, MEDIA_ROOTS } from "./media.js";
 
 export const BASELINE_DIR = join(DEV_DIR, ".baseline");
 export const OUT_DIR = join(DEV_DIR, "out");
@@ -70,8 +71,11 @@ export async function startApp(name: "old" | "new", port: number, gatewayPort: n
     env: {
       ...commonEnv(),
       PORT: String(port),
-      SUPABASE_URL: `http://127.0.0.1:${gatewayPort}`,
-      ...(name === "new" ? { DATABASE_URL: env.CAND_URL, DB_APPLICATION_NAME: "contract-new" } : {}),
+      // OLD:SUPABASE_URL 用「像雲端的」網址(公開網址形狀 = 正式環境舊網址),no-egress 的主機別名導到本機假閘道。
+      // NEW:SUPABASE_URL 仍指向閘道(只剩 Realtime 用);檔案走 MEDIA_ROOT(拋棄式目錄,lib/media.ts)。
+      ...(name === "old"
+        ? { SUPABASE_URL: OLD_SUPABASE_URL, CONTRACT_HOST_ALIAS: `${CONTRACT_SUPABASE_HOST}=127.0.0.1:${gatewayPort}` }
+        : { SUPABASE_URL: `http://127.0.0.1:${gatewayPort}`, DATABASE_URL: env.CAND_URL, DB_APPLICATION_NAME: "contract-new", MEDIA_ROOT: MEDIA_ROOTS.new }),
     },
     stdio: ["ignore", log, log],
   });

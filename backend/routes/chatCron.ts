@@ -10,15 +10,20 @@
  *   1. 撈出 expires_at < NOW() 的訊息（含 image_path）
  *   2. 批次刪 storage 中對應檔
  *   3. 刪 DB row
+ *   1–3 以每批 1000 則反覆做到沒有過期訊息為止(刻意差異 KD-13,修 P-13:原本只撈 1000 則刪檔、卻刪掉全部過期列,
+ *   超過 1000 則時其餘訊息的圖檔永遠留在磁碟上)。
  */
 
 import express, { Request, Response, Router } from "express";
-import { supabaseAdmin } from "../config/supabase.js"; // 只用 Storage(remove),W5 另行處理
 import { db } from "../db/index.js";
 import { logger } from "../utils/logger.js";
 import { IMAGE_BUCKETS } from "../utils/imageStorage.js";
+import * as mediaStore from "../storage/mediaStore.js";
 
 const router: Router = express.Router();
+
+/** 過期訊息清理的批次上限(1000 則 × 200 批 = 20 萬則 / 次;剩下的下次 cron 接著做) */
+const CHAT_CLEANUP_MAX_ROUNDS = 200;
 
 router.get(
   "/cleanup-chat",
@@ -38,37 +43,42 @@ router.get(
     try {
       const now = new Date().toISOString();
 
-      // 1. 找過期訊息
-      // LIMIT 1000:保留 PostgREST 預設上限(規範 §3.6,chat_messages 會一直長)
-      const expired = await db.many<{ id: number; image_path: string | null }>(
-        `SELECT id, image_path FROM chat_messages WHERE expires_at < $1 LIMIT 1000`,
-        [now],
-      );
-
-      const total = expired.length;
-      const paths = expired
-        .map((m) => m.image_path)
-        .filter((p): p is string => !!p);
-
-      // 2. 刪 storage 檔案（最多每批 100 個 path）
+      // 1–3. 過期訊息:每批「撈 1000 則 → 刪檔 → 依 id 刪這批列」,直到沒有為止(KD-13 / P-13)。
+      // 原程式:撈 1000 則(PostgREST 上限)只刪這些的檔,接著 DELETE … WHERE expires_at < now 刪「全部」過期列
+      // → 超過 1000 則時其餘訊息的圖檔變成孤兒(chat-images 不在 imageCron 的掃描範圍)。
+      // 1000 則以內結果與原程式相同:同一批訊息、同樣的檔、刪掉同樣的列;回應的 messagesDeleted = 總則數。
+      let total = 0;
       let deletedFiles = 0;
-      for (let i = 0; i < paths.length; i += 100) {
-        const batch = paths.slice(i, i + 100);
-        const { error: rmErr } = await supabaseAdmin.storage
-          .from(IMAGE_BUCKETS.CHAT)
-          .remove(batch);
-        if (rmErr) {
-          logger.warn("storage 清理部分失敗（不阻擋 DB 刪除）", {
-            error: rmErr.message,
-            batchSize: batch.length,
-          });
-        } else {
-          deletedFiles += batch.length;
-        }
-      }
+      for (let round = 0; round < CHAT_CLEANUP_MAX_ROUNDS; round++) {
+        const expired = await db.many<{ id: number; image_path: string | null }>(
+          `SELECT id, image_path FROM chat_messages WHERE expires_at < $1 ORDER BY id LIMIT 1000`,
+          [now],
+        );
+        if (expired.length === 0) break;
+        total += expired.length;
 
-      // 3. 刪 DB row
-      await db.query(`DELETE FROM chat_messages WHERE expires_at < $1`, [now]);
+        const paths = expired
+          .map((m) => m.image_path)
+          .filter((p): p is string => !!p);
+
+        // 2. 刪檔案（最多每批 100 個 path）;失敗不阻擋 DB 刪除(= 原程式)
+        for (let i = 0; i < paths.length; i += 100) {
+          const batch = paths.slice(i, i + 100);
+          try {
+            await mediaStore.remove(IMAGE_BUCKETS.CHAT, batch);
+            deletedFiles += batch.length;
+          } catch (rmErr) {
+            logger.warn("storage 清理部分失敗（不阻擋 DB 刪除）", {
+              error: (rmErr as Error).message,
+              batchSize: batch.length,
+            });
+          }
+        }
+
+        // 3. 刪 DB row(只刪這一批)
+        await db.query(`DELETE FROM chat_messages WHERE id = ANY($1::int[])`, [expired.map((m) => m.id)]);
+        if (expired.length < 1000) break;
+      }
 
       // 4. 清過期通知（順便處理，省一條 cron 名額）
       let deletedNotifs = 0;

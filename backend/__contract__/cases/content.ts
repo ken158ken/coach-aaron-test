@@ -1,5 +1,6 @@
 /** routes/content.ts —— site_content / site_popups(公開讀取 + 管理 CRUD) */
 import { defineCases } from "../lib/define.js";
+import { SEED } from "../lib/mediaFixtures.js";
 
 const CLD = "https://res.cloudinary.com/daejq0zo9/image/upload/v1/test/hero.jpg";
 
@@ -53,4 +54,8 @@ export default defineCases("content", [
     body: { popupTitle: "x" }, write: true, expectStatus: 500 },
   { name: "刪除彈窗", as: "admin", method: "DELETE", path: "/api/content/admin/popups/2", write: true },
   { name: "刪除彈窗 未登入 → 401", method: "DELETE", path: "/api/content/admin/popups/2", write: true, expectStatus: 401 },
+
+  // ── W6:image 型內容的暫存圖 → content-images/site_{content_key}/image_… ──
+  { name: "W6 更新內容 改成 image + 本站暫存圖 → finalize", as: "admin", method: "PUT", path: "/api/content/admin/1", write: true,
+    body: { contentType: "image", contentValue: `@@MEDIA@@${SEED.contentTemp}` } },
 ]);

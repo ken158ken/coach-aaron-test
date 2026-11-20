@@ -1,5 +1,6 @@
 /** routes/articles.ts —— 公開列表 / 單篇 / 評分 / 留言 + 管理 CRUD。含 articles.ts:151 的外鍵欄位提示嵌入 users:author_id(…) */
 import { defineCases } from "../lib/define.js";
+import { SEED } from "../lib/mediaFixtures.js";
 
 const CLD = "https://res.cloudinary.com/daejq0zo9/image/upload/v1/test/a.jpg";
 
@@ -96,4 +97,9 @@ export default defineCases("articles", [
   { name: "留言可見性 沒給值 → 500", as: "admin", method: "PUT", path: "/api/articles/comments/1/visibility", body: {}, write: true, expectStatus: 500 },
   { name: "留言可見性 不存在 → 500", as: "admin", method: "PUT", path: "/api/articles/comments/999/visibility", body: { isVisible: true }, write: true, expectStatus: 500 },
   { name: "留言可見性 會員 → 403", as: "member", method: "PUT", path: "/api/articles/comments/1/visibility", body: { isVisible: false }, write: true, expectStatus: 403 },
+
+  // ── W6:文章封面 / 橫幅 / 內文插圖 temp → {article_id}/ ──
+  { name: "W6 建立文章 暫存封面 + 內文暫存插圖 → finalize", as: "admin", method: "POST", path: "/api/articles", write: true,
+    body: { title: "有圖的文章", slug: "w6-article", thumbnailUrl: `@@MEDIA@@${SEED.articleTempCover}`,
+      content: `<p>x</p><img src="@@MEDIA@@${SEED.articleTempContent}" alt="y">` } },
 ]);

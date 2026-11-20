@@ -4,9 +4,10 @@
  *   C1 = 00…01 DM(member ↔ coach)、C2 = 00…02 群組(coach 管理員、member、member2,user 9 已離開)、
  *   C3 = 00…03 DM(member2 ↔ admin)、C4 = 00…04 群組(admin 管理員、member,沒訊息)、
  *   L  = 10…03 群組(member2 在 11-18 離開)、D2 = 10…04 第二個 member2 ↔ admin DM
- * 圖片上傳(multipart)runner 送不了 → 沒有案例;那條路徑的 SQL 與文字訊息同一條 INSERT(見 G1 回報)。
+ * 圖片上傳(multipart):W6 補了案例(檔案系統最終狀態 + chat_messages 的 image_url / image_path 逐欄比)。
  */
 import { defineCases, PARALLEL_NOTIFICATIONS } from "../lib/define.js";
+import { PNG_A, PNG_B, PNG_C, PNG_D, png, dataUrl, SEED } from "../lib/mediaFixtures.js";
 
 const C1 = "00000000-0000-4000-8000-000000000001";
 const C2 = "00000000-0000-4000-8000-000000000002";
@@ -119,4 +120,16 @@ export default defineCases("chat", [
   // ---- 管理員清單 ----
   { name: "管理員清單", as: "member", method: "GET", path: "/api/chat/admins", unordered: USERS_UNORDERED },
   { name: "管理員清單 未登入 → 401", method: "GET", path: "/api/chat/admins", expectStatus: 401 },
+
+  // ── W6:圖片訊息(multipart;原檔不經 sharp,存 chat-images/{convId}/{ts}-{rand}.{ext})──
+  { name: "W6 傳圖片訊息(png,無文字)", as: "member", method: "POST", path: `/api/chat/conversations/${C1}/messages`, write: true,
+    multipart: { files: [png("image", PNG_A)] } },
+  { name: "W6 傳圖片 + 文字(群組,多位收件人)", as: "coach", method: "POST", path: `/api/chat/conversations/${C2}/messages`, write: true,
+    multipart: { fields: { content: "看這張" }, files: [png("image", PNG_B, "照片.png")] }, ...PARALLEL_NOTIFICATIONS },
+  { name: "W6 傳圖片 不支援的格式(fileFilter 略過檔案)+ 沒文字 → 400", as: "member", method: "POST", path: `/api/chat/conversations/${C1}/messages`, write: true, expectStatus: 400,
+    multipart: { files: [{ field: "image", filename: "a.svg", contentType: "image/svg+xml", data: "<svg xmlns=\"http://www.w3.org/2000/svg\"/>" }] } },
+  { name: "W6 傳圖片 超過 5 MB(multer LIMIT_FILE_SIZE 走全域錯誤處理 → 500,既有行為)→ 不落檔", as: "member", method: "POST", path: `/api/chat/conversations/${C1}/messages`, write: true, expectStatus: 500,
+    multipart: { fields: { content: "大圖" }, files: [{ field: "image", filename: "big.png", contentType: "image/png", data: "x".repeat(5 * 1024 * 1024 + 1) }] } },
+  { name: "W6 傳圖片 非成員 → 403(不落檔)", as: "empty", method: "POST", path: `/api/chat/conversations/${C1}/messages`, write: true, expectStatus: 403,
+    multipart: { files: [png("image", PNG_C)] } },
 ]);

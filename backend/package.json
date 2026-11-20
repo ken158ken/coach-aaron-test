@@ -13,6 +13,7 @@
     "contract": "node --import tsx __contract__/run.ts",
     "test:contract-lib": "node --import tsx --test __contract__/lib/__tests__/*.test.ts",
     "test:realtime": "node --import tsx --test --test-concurrency=1 realtime/__tests__/*.test.ts",
+    "test:storage": "node --import tsx --test --test-concurrency=1 storage/__tests__/*.test.ts",
     "check:db": "node ../scripts/check-db-calls.mjs",
     "verify": "bash ../dev/scripts/verify-all.sh"
   },

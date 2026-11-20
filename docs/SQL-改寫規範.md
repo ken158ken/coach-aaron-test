@@ -461,6 +461,7 @@ export default defineCases("chat", [
 | `multipart` | `multipart/form-data` 本體(與 `body` 互斥):`{ fields: {k: v}, files: [{ field, filename, contentType, data: "utf8" \| { base64 } }] }` |
 | `tables` | 只比這些表(**不要用來繞過比對**;整表比對已與列順序無關,單一欄位用 `ignoreColumns`) |
 | `knownDiff` | 預期不同(§9 的 KD 編號)。報表列為「≈ 刻意差異」 |
+| `@@MEDIA@@`(寫在 `path` / `body` / `multipart` 裡) | W6:送出前換成該邊的自家檔案網址前綴(OLD `https://contractref.supabase.co/storage/v1/object/public/`、NEW `https://aaron-coach.example.test/media/`)= 前端把伺服器給的網址原樣送回。例:`thumbnail: "@@MEDIA@@thumbnails/temp_1700000000001_vid001.webp"` |
 
 **每個端點至少**:一個正常路徑(有資料)、一個權限 / 不存在 / 壞輸入、會寫的端點一個寫入案例;有分頁 / 篩選 / 搜尋參數的,各一個。案例需要的資料不夠 → 在 `dev/fixtures/` 新增 `3x-<檔名>.sql`(假資料、`@example.test`),重跑 `bash dev/scripts/up.sh`。**不改**別組已有的 fixture 列(會改到別組的預期結果);只新增。
 
@@ -479,6 +480,15 @@ export default defineCases("chat", [
 - **每個寫入案例之後一律還原快照**(即使指紋沒變):no-op UPDATE 不改內容但改實體列序;沒有 ORDER BY 或 ORDER BY 有平手的查詢,回傳順序取決於實體列序。
 - **兩個庫的查詢計畫保持一致**:對照環境關掉 autovacuum(`dev/compose.yml`),統計只在 build-db 對樣板 `ANALYZE` 一次、複製給 oracle / cand。否則兩邊在不同時間點自動重算統計 → 計畫不同 → 平手列的順序不同(整合時 articles 分頁實測隨機失敗的原因)。
 - `ignoreColumns` / `effects` / `multipart` 見 §8.1。
+
+W6(檔案儲存)補的規則(`lib/media.ts`、`lib/fakeStorage.ts`、`lib/compare.ts` 規則 7;細節 `docs/檔案儲存.md` §7):
+- **檔案系統最終狀態逐檔比**:OLD 的假閘道改成真的存檔的假 Storage(`dev/out/media/old`),NEW 用本機檔案(`dev/out/media/new`,MEDIA_ROOT),
+  兩邊從同一份種子 `dev/fixtures/media/` 還原(動到檔案的案例之後還原)。比每個檔的路徑(正規化後)、sha256、大小;NEW 的 `.staging` 殘留、符號連結、
+  **NEW 還在呼叫 Supabase Storage** 都算差異。OLD 的 Storage 呼叫本身不再逐筆比(過程不同,結果才是契約)。
+- **網址前綴**:每邊只把**自己的**前綴換成 `<MEDIA>/`(NEW 若寫出舊網址照樣報差異)。cand 的假資料在 build-db 時已用 `backend/scripts/media-url-rewrite.ts`
+  改寫成新網址(= 切換日步驟);runner 起始的「oracle 與 cand 資料相同」檢查,對指紋不同的表改用同一套前綴正規化逐列比。
+- **檔名時間戳**:字串裡「這次執行當下」的 13 位毫秒時間戳(+ 黏著的 4–6 碼亂數)→ 新產生的檔先依內容配對 `<FILE#n>`,其餘依出現順序 `<TS#n>`。
+- 自我測試:`npm run contract -- --case W6 --tamper-media touch|flip`(對 NEW 檔案樹多放一個檔 / 改一個位元組 → 動到檔案的案例必須 ✗);`npm run test:contract-lib` 的規則 7 三項。
 
 ### 8.4 OLD / NEW 是什麼
 
@@ -505,6 +515,8 @@ export default defineCases("chat", [
 | KD-09 | `routes/chatCron.ts`「舊對話有沒有訊息」 | 逐列撈訊息、被截在 1000 列 → 訊息多於 1000 則的舊對話被誤判成空對話,**連訊息一起刪掉**(FK CASCADE) | `SELECT DISTINCT conversation_id`、不截 | ✅ G1(假資料規模看不出,靠審查) |
 | KD-10 | `routes/bookings.ts` `loadBusyIntervals` | 不看 error:查詢失敗 = 當作沒有忙碌區間 → 可能重複預約 | 錯誤往外丟 → 500(§4.2 ②) | ✅ G1(只在錯誤路徑,靠審查) |
 | KD-11 | 多步寫入改成交易:`notes.ts` 搬移頁面(本頁 + 子樹 ancestors)、刪頁(本頁 + 子樹);`feedback.ts` 建串(串 + 首則訊息)、刪整串(圖 / 訊息 / 串) | 逐條非交易:中途失敗留下半搬移的樹 / 空串;notes 子樹 > 300 頁時**本頁已搬、子樹沒動**就回 400 | `db.tx`:中途失敗整筆回滾;子樹過大 → 回滾後回 400(本頁不動) | ✅ G4(正常路徑相同;錯誤路徑靠審查) |
+| KD-12 | `routes/imageCron.ts` 孤兒掃描的引用集合(原 `collectSourceRefs`,P-21) | 每頁一條 `LIMIT 1000 OFFSET n`、**沒有 ORDER BY** → 掃描期間有刪除 / 更新時頁與頁之間位移、漏讀列 → 漏掉的引用 = **仍在使用的圖被當孤兒刪掉**(不可逆) | 每張來源表**單一查詢**一次讀完(同一快照,不會漏也不會重複);`LIMIT 10001`,超過 1 萬列照舊放棄整個掃描(安全閥) | ✅ W6(≤ 1000 列與舊程式相同,對照全過;超過一頁 + 掃描中刪列 → `storage/__tests__/cron.test.ts`,含舊分頁會漏讀的示範) |
+| KD-13 | `routes/chatCron.ts` 過期訊息清理(P-13) | 撈 1000 則(PostgREST 上限)只刪這些的圖檔,接著 `DELETE … WHERE expires_at < now` 刪**全部**過期列 → 超過 1000 則時其餘訊息的圖檔永遠留在磁碟(chat-images 不在 imageCron 範圍) | 每批「撈 1000 則(ORDER BY id)→ 刪檔 → 依 id 刪這批列」反覆到沒有為止(上限 200 批 / 次);`messagesDeleted` = 總則數 | ✅ W6(≤ 1000 則與舊程式相同;1500 則 → `storage/__tests__/cron.test.ts`) |
 
 **沒有登記 KD、但屬於「錯誤路徑變得更嚴格」的改善**(§4.2 ②,正常資料下對照看不出差別,不另編號):原本不看 error、但拿到 null 會出錯或只是偷懶的讀取改成 throw → 500(例如 chat 對話列表的最後訊息查詢);auth.ts 的 `.single()` + `if (error || !data)` 改用 `badInputAsNull`(資料庫連線錯誤 → 500,不再當成「查無此人」,§12.2)。
 **刻意照舊、沒有修的既有 bug** → `docs/既有問題清單.md`(那裡也列了上面 KD 的修法與風險)。
@@ -515,7 +527,8 @@ export default defineCases("chat", [
 
 ## 10. 不在這次改寫範圍(原樣留著)
 
-- **Storage**(`supabaseAdmin.storage.from(…)…`,約 22 處)與 **Realtime**(`supabaseAdmin.channel(…)`,2 處;**已由 W5 改成 `realtime/publish`**,見 `docs/即時通訊.md`):另有工作包 W5 / W6。這些呼叫**原封不動**,所以這些檔的 `import { supabaseAdmin } from "../config/supabase.js"` 也要留著(只拿來用 storage / channel)。對照測試經假閘道記錄這些呼叫,兩邊要一樣。
+- **Storage**(`supabaseAdmin.storage.from(…)…`,約 22 處):**W6 已改成本機檔案**(`backend/storage/mediaStore.ts`,`docs/檔案儲存.md`),`check:db` 的 Storage 欄為 0。
+- **Realtime**(`supabaseAdmin.channel(…)`,2 處):**W5 已改成 `realtime/publish`**(SSE + LISTEN/NOTIFY,`docs/即時通訊.md`)。
 - `backend/config/supabase.ts`、`utils/env.ts` 的 SUPABASE_* 檢查、`package.json` 的 `@supabase/supabase-js`:W7 收尾時才拿掉。
 - 前端、Android App、部署(`~/aaron-coach`)。
 

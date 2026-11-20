@@ -5,7 +5,9 @@
  * @description
  * 全站圖片欄位只接受兩種來源：
  *   1. Cloudinary（不限帳號）— 只驗證與引用，程式無法刪除遠端資產
- *   2. 自家 Supabase Storage 公開網址 — 由後端 /api/uploads/* 上傳產生
+ *   2. 自家檔案公開網址 — 由後端 /api/uploads/* 上傳產生：
+ *        `${VITE_SITE_URL}/media/<bucket>/<路徑>`(例 https://aaron-coach.com/media/course-images/12/cover_….webp)
+ *      過渡期(資料庫內容還沒改寫成新網址之前)也認舊的 `https://<ref>.supabase.co/storage/v1/object/public/<bucket>/…`
  *
  * ⚠️ 這是前端唯一一份驗證實作。新增圖片欄位請 import 這裡，
  *    不要再各自寫一份 regex（歷史上散落 8 份，行為互相矛盾造成存檔失敗）。
@@ -16,12 +18,24 @@
 export const CLOUDINARY_PREFIX = "https://res.cloudinary.com/";
 
 /**
- * Supabase Storage 公開物件路徑特徵。
- * bucket 限定本站管理的清單（與 backend/utils/imageUrl.ts 的 bucket 註冊表對齊），
+ * 自管 bucket 清單(與 backend/utils/imageUrl.ts 的 bucket 註冊表對齊),
  * 避免前端放行了外站/未管理 bucket 的網址、到後端才被 400 擋下。
  */
-const SUPABASE_PUBLIC_PATTERN =
-  /^https:\/\/[a-z0-9-]+\.supabase\.co\/storage\/v1\/object\/public\/(thumbnails|course-images|lesson-thumbnails|article-images|content-images|lp-images|chat-images)\/.+/i;
+const OWN_BUCKETS = "(thumbnails|course-images|lesson-thumbnails|article-images|content-images|lp-images|chat-images)";
+
+/** 網站根網址(與 SEOHead 相同的來源);新的自家檔案網址 = `${SITE_ORIGIN}/media/<bucket>/…` */
+const SITE_ORIGIN = String(import.meta.env?.VITE_SITE_URL || "https://aaron-coach.com").replace(/\/+$/, "");
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** 新格式:本站 /media/ 底下的自管 bucket(絕對網址) */
+const MEDIA_PUBLIC_PATTERN = new RegExp(`^${escapeRe(SITE_ORIGIN)}/media/${OWN_BUCKETS}/.+`, "i");
+
+/** 舊格式(過渡期):Supabase Storage 公開物件網址。資料庫內容切換日改寫完、確認 0 殘留後可刪 */
+const LEGACY_SUPABASE_PUBLIC_PATTERN = new RegExp(
+  `^https://[a-z0-9-]+\\.supabase\\.co/storage/v1/object/public/${OWN_BUCKETS}/.+`,
+  "i",
+);
 
 /** 允許上傳的 MIME 類型（與後端 multer fileFilter 對齊） */
 export const ACCEPTED_IMAGE_TYPES = [
@@ -43,9 +57,11 @@ export function isCloudinaryUrl(url: string): boolean {
   return typeof url === "string" && url.trim().startsWith(CLOUDINARY_PREFIX);
 }
 
-/** 是否為自家 Supabase Storage 公開網址 */
+/** 是否為自家檔案公開網址(新格式 /media/;過渡期也認舊 Supabase 網址) */
 export function isOwnStorageUrl(url: string): boolean {
-  return typeof url === "string" && SUPABASE_PUBLIC_PATTERN.test(url.trim());
+  if (typeof url !== "string") return false;
+  const u = url.trim();
+  return MEDIA_PUBLIC_PATTERN.test(u) || LEGACY_SUPABASE_PUBLIC_PATTERN.test(u);
 }
 
 /**

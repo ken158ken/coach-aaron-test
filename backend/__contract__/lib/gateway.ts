@@ -1,12 +1,14 @@
 /**
  * 假的「Supabase 閘道」:supabase-js 只認一個 SUPABASE_URL,底下分 /rest/v1、/storage/v1、/realtime/v1。
  *   /rest/v1/*      → 轉給 PostgREST(OLD → oracle、NEW → cand;NEW 只有「還沒改寫的檔」會走到)
- *   /storage/v1/*   → stub:不存檔,回 storage-js 能接受的回應,並**記錄呼叫**(兩邊的 Storage 呼叫也要一樣)
+ *   /storage/v1/*   → 有給 storageRoot(OLD):真的存檔的假 Storage(lib/fakeStorage.ts),與 NEW 的本機檔案逐檔比對;
+ *                     沒給(NEW):舊 stub(不存檔)。兩種都**記錄呼叫**(NEW 不該再有任何 Storage 呼叫,runner 會檢查)
  *   /realtime/v1/*  → stub:broadcast 回 202,記錄呼叫
  * 每個請求帶 `x-contract-case` 標頭時,記錄歸到該案例(runner 打 app 時加這個標頭;app 不會轉傳,
  * 所以改用「目前案例」全域變數——runner 一次只跑一個案例,夠用)。
  */
 import http from "node:http";
+import { FakeStorage } from "./fakeStorage.js";
 
 export interface SideEffect {
   kind: "storage" | "realtime";
@@ -22,7 +24,11 @@ export class Gateway {
   /** 1×1 webp(download stub 回這個) */
   private static PIXEL = Buffer.from("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA", "base64");
 
-  constructor(readonly name: string, readonly postgrestUrl: string, readonly port: number) {}
+  private readonly fakeStorage: FakeStorage | null;
+
+  constructor(readonly name: string, readonly postgrestUrl: string, readonly port: number, storageRoot?: string) {
+    this.fakeStorage = storageRoot ? new FakeStorage(storageRoot) : null;
+  }
 
   async start(): Promise<void> {
     this.server = http.createServer((req, res) => this.handle(req, res));
@@ -83,6 +89,14 @@ export class Gateway {
     const method = req.method || "GET";
     const json = (status: number, v: unknown) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(v));
     let detail: unknown = undefined;
+    if (this.fakeStorage) {
+      let d: unknown = body.length;
+      try { d = JSON.parse(body.toString("utf8")); } catch { /* 上傳的檔案內容 */ }
+      this.effects.push({ kind: "storage", method, path, detail: typeof d === "number" ? { bytes: d } : d });
+      if (this.fakeStorage.handle(req, res, path, body)) return;
+      json(404, { statusCode: "404", error: "not_found", message: `fake storage: 不支援 ${method} ${path}` });
+      return;
+    }
     // storage-js 2.x 的路徑:POST/PUT /object/{bucket}/{path}(上傳)、DELETE /object/{bucket}(body {prefixes})、
     // POST /object/list/{bucket}(列表)、GET /object/{bucket}/{path} 或 /object/authenticated/{bucket}/{path}(下載)
     if (method === "DELETE") {

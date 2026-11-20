@@ -27,10 +27,15 @@ cd backend && npm run verify -- --fresh --repeat 5   # 全套驗收:重建 → t
 | 上傳檔案 | `multipart: { fields: { kind: "thumb" }, files: [{ field: "file", filename: "a.png", contentType: "image/png", data: { base64: "…" } }] }` |
 | 回應本體的無序陣列 / 隨機欄位 | `unordered` / `ignore`(路徑語法 `$.a[*].b`) |
 | 預期不同(修掉既有 bug) | `knownDiff: { id: "KD-xx", reason }`(`docs/SQL-改寫規範.md` §9) |
+| 本體要帶「本站檔案網址」(W6) | 寫 `@@MEDIA@@<bucket>/<路徑>`,runner 換成各邊前綴;檔案系統最終狀態自動逐檔比(種子 `dev/fixtures/media/`,`docs/檔案儲存.md` §7) |
 
 證明比對沒有被放鬆:
 - `cd backend && npm run test:contract-lib`(`__contract__/lib/__tests__/compare.test.ts`:改一欄 / 多一列 / 重複列 / uuid 對應錯 / id 配錯 / 時間差 > 5 秒 / 型別 / 鍵順序都要抓到)
 - `npm run contract -- --file chat --case 建群組 --tamper-cand "UPDATE chat_conversations SET title = title || 'x' WHERE created_at > now() - interval '1 minute'"` → 該案例必須 ✗
+
+- `npm run contract -- --case W6 --tamper-media touch`(或 `flip`)→ 動到檔案的案例必須 ✗(檔案系統比對沒放鬆)
+
+檔案儲存(W6)另有 `cd backend && npm run test:storage`(路徑安全、`/media` 供應、KD-12 / KD-13、切換日工具;`npm run verify` 會一起跑)。
 
 全套 runner 打不到的兩支另有比對工具(`npm run verify` 會一起跑):`__contract__/tools/api-js-compare.ts`(api/*.js)、`__contract__/tools/oauth-compare.ts`(utils/oauth.ts 直接呼叫)。
 

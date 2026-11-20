@@ -30,7 +30,7 @@
 
 import express, { Request, Response, Router } from "express";
 import multer from "multer";
-import { supabaseAdmin } from "../config/supabase.js"; // 只剩 Storage(私有 bucket)用;資料庫一律走 db
+import * as mediaStore from "../storage/mediaStore.js"; // 私有 bucket(feedback-images):本機檔案,不經 /media 供應
 import { db, likePattern, rangeToLimit } from "../db/index.js";
 import { authenticateToken, requireAdmin } from "../middleware/auth.js";
 import { createRateLimiter } from "../middleware/rateLimiter.js";
@@ -256,15 +256,14 @@ async function attachImages(
       const random = Math.random().toString(36).slice(2, 8);
       const filePath = `${threadId}/${stamp}-${random}.${ext}`;
 
-      const { error: upErr } = await supabaseAdmin.storage
-        .from(FEEDBACK_BUCKET)
-        .upload(filePath, file.buffer, {
-          contentType: file.mimetype,
-          cacheControl: "604800",
-          upsert: false,
-        });
+      let upErr: unknown = null;
+      try {
+        await mediaStore.upload(FEEDBACK_BUCKET, filePath, file.buffer, { contentType: file.mimetype, upsert: false });
+      } catch (e) {
+        upErr = e;
+      }
       if (upErr) {
-        logger.error("反饋圖片上傳失敗", upErr, { threadId, messageId });
+        logger.error("反饋圖片上傳失敗", upErr as Error, { threadId, messageId });
         continue;
       }
 
@@ -281,7 +280,7 @@ async function attachImages(
       if (insErr) {
         logger.error("反饋圖片寫入失敗", insErr as Error, { threadId, messageId });
         // 回收剛上傳的孤兒檔
-        await supabaseAdmin.storage.from(FEEDBACK_BUCKET).remove([filePath]);
+        await mediaStore.remove(FEEDBACK_BUCKET, [filePath]).catch(() => undefined);
         continue;
       }
       ok += 1;
@@ -819,12 +818,11 @@ router.delete(
 /** 清空某 thread 在 bucket 的所有圖片（best-effort）*/
 async function deleteThreadImages(threadId: string): Promise<void> {
   try {
-    const { data: list } = await supabaseAdmin.storage
-      .from(FEEDBACK_BUCKET)
-      .list(threadId, { limit: 1000 });
-    const paths = (list || []).map((f) => `${threadId}/${f.name}`);
+    // 原程式:list(threadId, {limit:1000}) 不看 error(資料夾 + 檔案都列,資料夾名稱也拿去 remove → 刪不到,無害)
+    const list = await mediaStore.list(FEEDBACK_BUCKET, threadId, { limit: 1000 });
+    const paths = list.map((f) => `${threadId}/${f.name}`);
     if (paths.length) {
-      await supabaseAdmin.storage.from(FEEDBACK_BUCKET).remove(paths);
+      await mediaStore.remove(FEEDBACK_BUCKET, paths);
     }
   } catch (err) {
     logger.warn("清除反饋圖片失敗（不阻擋刪除）", {
@@ -869,18 +867,19 @@ router.get(
         return;
       }
 
-      const { data: blob, error: dlErr } = await supabaseAdmin.storage
-        .from(FEEDBACK_BUCKET)
-        .download(img.file_path);
-      if (dlErr || !blob) {
-        logger.error("下載反饋圖片失敗", dlErr || new Error("no blob"), {
+      // 私有檔:只從這條驗過身分的路由讀(mediaStore 不提供私有 bucket 的公開網址,/media 也不供應)。
+      // 整個讀進記憶體再 res.send(≤ 10 MB,= 原程式 blob → Buffer):保留原本的 Content-Length / ETag / 條件請求行為
+      let buf: Buffer;
+      try {
+        buf = await mediaStore.read(FEEDBACK_BUCKET, img.file_path);
+      } catch (dlErr) {
+        logger.error("下載反饋圖片失敗", dlErr as Error, {
           imageId,
         });
         res.status(404).json({ error: "圖片不存在" });
         return;
       }
 
-      const buf = Buffer.from(await blob.arrayBuffer());
       res.setHeader("Content-Type", img.mime_type || "application/octet-stream");
       res.setHeader("Cache-Control", "private, max-age=3600");
       res.setHeader(
@@ -985,7 +984,10 @@ router.delete(
       }
       const paths = imgs.map((i) => i.file_path).filter(Boolean);
       if (paths.length) {
-        await supabaseAdmin.storage.from(FEEDBACK_BUCKET).remove(paths);
+        // 原 storage-js remove 不會丟錯(回 error 物件、沒人看)→ 這裡也不讓刪檔失敗擋住刪訊息
+        await mediaStore.remove(FEEDBACK_BUCKET, paths).catch((e) =>
+          logger.warn("刪除反饋訊息圖片檔失敗", { error: (e as Error)?.message, messageId }),
+        );
         try {
           await db.query(`DELETE FROM feedback_images WHERE message_id = $1`, [messageId]);
         } catch (e) {

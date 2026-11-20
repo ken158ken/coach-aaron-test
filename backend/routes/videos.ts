@@ -12,7 +12,8 @@
 
 import express, { Request, Response, Router } from 'express';
 import sharp from 'sharp';
-import { supabaseAdmin } from '../config/supabase.js'; // 只剩 Storage(縮圖);資料庫走 db
+import * as mediaStore from '../storage/mediaStore.js'; // 縮圖:本機檔案(取代 Supabase Storage)
+import { parseStorageUrl } from '../utils/imageUrl.js';
 import { db, patchSet, rangeToLimit } from '../db/index.js';
 import { authenticateToken, requireAdmin } from '../middleware/auth.js';
 
@@ -28,13 +29,15 @@ type VideoRow = Record<string, unknown> & { video_id: number; thumbnail_url: str
 // Storage 輔助函式
 // ───────────────────────────────────────────────────────────────
 
-const STORAGE_PUBLIC_PREFIX = `${process.env.SUPABASE_URL ?? ''}/storage/v1/object/public/${THUMBNAIL_BUCKET}/`;
-
-/** 從公開 URL 擷取 bucket 內的檔名；不屬於本 bucket 則回 null */
+/**
+ * 從公開 URL 擷取 bucket 內的檔名；不屬於本 bucket 則回 null。
+ * 原本比對 `${SUPABASE_URL}/storage/v1/object/public/thumbnails/` 前綴、不解碼;改用 utils/imageUrl.ts 的
+ * parseStorageUrl(新網址 `${PUBLIC_MEDIA_BASE}thumbnails/…`,過渡期也認舊網址)。縮圖檔名一律 ASCII,解碼與否結果相同。
+ */
 function parseStorageFilename(url: string | null | undefined): string | null {
-  if (!url) return null;
-  if (!url.startsWith(STORAGE_PUBLIC_PREFIX)) return null;
-  return url.slice(STORAGE_PUBLIC_PREFIX.length).split('?')[0];
+  const parsed = parseStorageUrl(url);
+  if (!parsed || parsed.bucket !== THUMBNAIL_BUCKET) return null;
+  return parsed.path;
 }
 
 /** 在 URL 尾端加上 ?v=timestamp 以破除瀏覽器快取 */
@@ -46,7 +49,7 @@ function cacheBust(url: string): string {
 /** 安全刪除 Storage 檔案（找不到也不報錯） */
 async function removeStorageFile(filename: string): Promise<void> {
   try {
-    await supabaseAdmin.storage.from(THUMBNAIL_BUCKET).remove([filename]);
+    await mediaStore.remove(THUMBNAIL_BUCKET, [filename]);
   } catch {
     /* best effort */
   }
@@ -65,16 +68,14 @@ async function finalizeThumbnail(
   if (sourceFilename !== targetFilename) {
     // 目的檔若已存在，先刪除再 move（Supabase move 不支援 overwrite）
     await removeStorageFile(targetFilename);
-    const { error } = await supabaseAdmin.storage
-      .from(THUMBNAIL_BUCKET)
-      .move(sourceFilename, targetFilename);
-    if (error) throw new Error(`Storage move failed: ${error.message}`);
+    try {
+      await mediaStore.move(THUMBNAIL_BUCKET, sourceFilename, targetFilename);
+    } catch (error) {
+      throw new Error(`Storage move failed: ${(error as Error).message}`);
+    }
   }
 
-  const { data } = supabaseAdmin.storage
-    .from(THUMBNAIL_BUCKET)
-    .getPublicUrl(targetFilename);
-  return cacheBust(data.publicUrl);
+  return cacheBust(mediaStore.publicUrl(THUMBNAIL_BUCKET, targetFilename));
 }
 
 // ===== 公開 API =====
@@ -321,20 +322,12 @@ router.post(
         .toBuffer();
 
       const filename = `temp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.webp`;
-      const { error: uploadErr } = await supabaseAdmin.storage
-        .from(THUMBNAIL_BUCKET)
-        .upload(filename, webpBuffer, {
-          contentType: 'image/webp',
-          upsert: false,
-        });
+      await mediaStore.upload(THUMBNAIL_BUCKET, filename, webpBuffer, {
+        contentType: 'image/webp',
+        upsert: false,
+      });
 
-      if (uploadErr) throw uploadErr;
-
-      const { data } = supabaseAdmin.storage
-        .from(THUMBNAIL_BUCKET)
-        .getPublicUrl(filename);
-
-      res.json({ url: data.publicUrl });
+      res.json({ url: mediaStore.publicUrl(THUMBNAIL_BUCKET, filename) });
     } catch (err) {
       console.error('Upload thumbnail error:', err);
       res.status(500).json({ error: '上傳縮圖失敗' });

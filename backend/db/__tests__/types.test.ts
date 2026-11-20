@@ -90,7 +90,9 @@ test("B. 每張表 SELECT * 與 PostgREST 回應逐字相同", async () => {
     const mine = await db.many(`SELECT * FROM public."${t}" ORDER BY ${orderSql} LIMIT 1000`);
     const theirs = await pgrst(`/${t}?select=*&order=${cols.map((c) => `${c}.asc`).join(",")}`);
     assert.equal(theirs.status, 200, `${t}: PostgREST ${theirs.status} ${theirs.text.slice(0, 200)}`);
-    assert.equal(JSON.stringify(mine), JSON.stringify(JSON.parse(theirs.text)), `${t}: 與 PostgREST 不一致`);
+    // W6:cand 的自家檔案網址在 build-db 時已改寫成新網址(oracle 仍是舊網址)→ 只把這個前綴換回來再逐字比(型別 / 形狀照樣全比)
+    const mineText = JSON.stringify(mine).split("https://aaron-coach.example.test/media/").join("https://contractref.supabase.co/storage/v1/object/public/");
+    assert.equal(mineText, JSON.stringify(JSON.parse(theirs.text)), `${t}: 與 PostgREST 不一致`);
     checked++;
   }
   assert.ok(checked >= 52);

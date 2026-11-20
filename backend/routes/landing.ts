@@ -20,7 +20,7 @@ import express, { Request, Response, Router } from "express";
 import rateLimit from "express-rate-limit";
 import multer from "multer";
 import sharp from "sharp";
-import { supabaseAdmin } from "../config/supabase.js"; // 只剩 Storage(lp-images)用;查詢一律走 db
+import * as mediaStore from "../storage/mediaStore.js"; // lp-images:本機檔案(取代 Supabase Storage)
 import { db, patchSet, rangeToLimit, likePattern, badInputAsNull } from "../db/index.js";
 import { authenticateToken, requireAdmin, optionalAuth } from "../middleware/auth.js";
 import { sanitizeId, sanitizeSearchQuery } from "../utils/sanitizer.js";
@@ -647,7 +647,7 @@ router.get("/templates/:id/variants", async (req: Request, res: Response): Promi
 
 /**
  * POST /api/landing/projects/:id/images
- * 上傳圖片至 Supabase Storage lp-images bucket
+ * 上傳圖片至 lp-images bucket(本機檔案,storage/mediaStore.ts)
  * Body: multipart/form-data, field name: "image"
  * Returns: { url, path }
  */
@@ -671,18 +671,12 @@ router.post(
 
       const filename = `${numericValue}/${Date.now()}.webp`;
 
-      const { error: uploadErr } = await supabaseAdmin.storage
-        .from(LP_IMAGE_BUCKET)
-        .upload(filename, webpBuffer, { contentType: "image/webp", upsert: false });
+      await mediaStore.upload(LP_IMAGE_BUCKET, filename, webpBuffer, { contentType: "image/webp", upsert: false });
 
-      if (uploadErr) throw uploadErr;
-
-      const { data: publicData } = supabaseAdmin.storage
-        .from(LP_IMAGE_BUCKET)
-        .getPublicUrl(filename);
+      const publicUrl = mediaStore.publicUrl(LP_IMAGE_BUCKET, filename);
 
       logger.info("LP 圖片上傳成功", { projectId: numericValue, path: filename });
-      res.json({ url: publicData.publicUrl, path: filename });
+      res.json({ url: publicUrl, path: filename });
     } catch (err) {
       logger.error("LP 圖片上傳失敗", { error: (err as Error).message });
       sendError(res, 500, "圖片上傳失敗，請稍後再試");
@@ -708,8 +702,7 @@ router.delete(
       return;
     }
     try {
-      const { error } = await supabaseAdmin.storage.from(LP_IMAGE_BUCKET).remove([path]);
-      if (error) throw error;
+      await mediaStore.remove(LP_IMAGE_BUCKET, [path]); // 不存在 → 照樣成功(= Supabase)
       res.json({ success: true });
     } catch (err) {
       logger.error("LP 圖片刪除失敗", err);

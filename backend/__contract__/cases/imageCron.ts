@@ -2,8 +2,9 @@
  * routes/imageCron.ts(G3 改寫:7 條查詢;2 個端點)
  * - cleanup-images:引用集合(16 張來源表,動態表名 / 欄位 → sqlIdent 白名單)、軟刪除清理(fixture 33:courses 3001 / lessons 3002 /
  *   articles 3001 刪除超過 30 天 → 圖片欄設 NULL + Storage 整個資料夾刪除;courses 3002 無圖、3003 剛刪 → 不動)。
- *   本站 Storage 網址含 SUPABASE_URL(兩邊假閘道埠不同)→ 假資料裡沒有任何一邊認得的 storage 網址 → 引用集合為空 →
- *   temp / 孤兒兩步兩邊都跳過(回應的 errors 一樣)。若有任何來源表查詢失敗,errors 會少一條「引用集合為空」→ 比對抓得到。
+ *   W6:fixture 36 在 content_templates / homepage_banners 放了自家網址(OLD 舊網址、cand 已改寫成新網址)→ 引用集合不為空 →
+ *   temp TTL(10 個過期 temp 檔,被引用的 cover_old_ref 與 recent_* 不刪)、軟刪除整個資料夾、孤兒掃描(8 個)都真的跑,
+ *   兩邊的檔案系統最終狀態逐檔比(dev/fixtures/media/ 種子)。引用集合超過一頁的情況(KD-12)在 storage/__tests__/cron.test.ts。
  * - smoke:INSERT + DELETE 測試使用者、三張核心表可讀、文章 AEO 欄位(selectWithFallback)。
  */
 import { defineCases } from "../lib/define.js";

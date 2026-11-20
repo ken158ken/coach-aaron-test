@@ -1,5 +1,6 @@
 /** routes/landing.ts —— 模板 / 專案 / 欄位值 / 名單。含規劃書點名的 landing.ts:181 / :397(lp_templates 多對一嵌入)與 view 查詢 */
 import { defineCases } from "../lib/define.js";
+import { PNG_A, PNG_B, PNG_C, PNG_D, png, dataUrl, SEED } from "../lib/mediaFixtures.js";
 
 const KD03 = { id: "KD-03", reason: "offset 超過總數:舊 PostgREST 416 → 500;新回空清單" };
 
@@ -128,4 +129,13 @@ export default defineCases("landing", [
   { name: "名單刪除", as: "admin", method: "DELETE", path: "/api/landing/leads/1", write: true },
   { name: "名單刪除 不存在 → 404", as: "admin", method: "DELETE", path: "/api/landing/leads/999", write: true, expectStatus: 404 },
   { name: "名單刪除 會員 → 403", as: "member", method: "DELETE", path: "/api/landing/leads/1", write: true, expectStatus: 403 },
+
+  // ── W6:lp-images 上傳 / 刪除 ──
+  { name: "W6 上傳圖片 成功(sharp → webp,{projectId}/{ts}.webp)", as: "admin", method: "POST", path: "/api/landing/projects/1/images", write: true,
+    multipart: { files: [png("image", PNG_A)] } },
+  { name: "W6 上傳圖片 會員 → 403", as: "member", method: "POST", path: "/api/landing/projects/1/images", write: true, expectStatus: 403,
+    multipart: { files: [png("image", PNG_A)] } },
+  { name: "W6 上傳圖片 壞圖 → 500", as: "admin", method: "POST", path: "/api/landing/projects/1/images", write: true, expectStatus: 500,
+    multipart: { files: [{ field: "image", filename: "x.png", contentType: "image/png", data: "not an image" }] } },
+  { name: "W6 刪除圖片 不存在的檔 → 仍成功", as: "admin", method: "DELETE", path: "/api/landing/projects/1/images", body: { path: "1/1799999999999.webp" }, write: true },
 ]);

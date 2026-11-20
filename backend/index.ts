@@ -20,6 +20,7 @@ import {
   detectSuspiciousRequest,
 } from "./middleware/sanitize.js";
 import { apiLimiter } from "./middleware/rateLimiter.js";
+import { createMediaHandler } from "./storage/mediaHttp.js";
 
 /**
  * 驗證並取得環境變數
@@ -53,6 +54,10 @@ const isOwnVercelOrigin = (origin: string): boolean =>
 
 // 信任 proxy（Vercel 環境需要）
 app.set("trust proxy", 1);
+
+// 公開檔供應 /media/<公開 bucket>/<路徑>(取代 Supabase Storage 公開網址;storage/mediaHttp.ts)。
+// 掛在 CORS / body parser / 限流之前:純靜態檔、只有 GET / HEAD。正式環境由部署 adapter 直接掛同一支(見 docs/檔案儲存.md)。
+app.use("/media", createMediaHandler());
 
 // CORS 設定
 app.use(
