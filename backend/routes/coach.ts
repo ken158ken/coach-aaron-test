@@ -15,7 +15,7 @@
  */
 
 import express, { Request, Response, Router } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db, patchSet } from "../db/index.js";
 import { authenticateToken } from "../middleware/auth.js";
 import { requireCoachOrAdmin, getActiveCoach } from "../middleware/coachAuth.js";
 import {
@@ -37,6 +37,17 @@ import { format } from "date-fns/format";
 
 const router: Router = express.Router();
 
+// ===== SQL 白名單(值一律 $n 參數)=====
+
+/** PUT /profile 可能出現的欄位(= 原 patch 的鍵) */
+const COACH_PROFILE_PATCH_COLS = [
+  "display_name", "timezone", "default_slot_minutes", "buffer_minutes", "booking_notice_hours",
+  "booking_window_days", "cancellation_hours", "is_active", "google_calendar_id",
+] as const;
+
+/** PUT /availability/:id 可能出現的欄位 */
+const AVAILABILITY_PATCH_COLS = ["weekday", "start_time", "end_time", "is_active"] as const;
+
 // =======================================================
 // 公開 API — 給 booking 頁使用
 // =======================================================
@@ -49,14 +60,12 @@ router.get("/profile", async (_req: Request, res: Response): Promise<void> => {
       res.status(404).json({ error: "尚未設定教練" });
       return;
     }
-    const { data, error } = await supabaseAdmin
-      .from("coach_profile")
-      .select(
-        "id, display_name, timezone, default_slot_minutes, booking_notice_hours, booking_window_days, cancellation_hours, is_active",
-      )
-      .eq("id", coach.id)
-      .single();
-    if (error) throw error;
+    const data = await db.one(
+      `SELECT id, display_name, timezone, default_slot_minutes, booking_notice_hours, booking_window_days,
+              cancellation_hours, is_active
+         FROM coach_profile WHERE id = $1`,
+      [coach.id],
+    );
     res.json(data);
   } catch (err) {
     console.error("Get coach profile error:", err);
@@ -74,15 +83,14 @@ router.get(
         res.json([]);
         return;
       }
-      const { data, error } = await supabaseAdmin
-        .from("coach_availability_rules")
-        .select("id, weekday, start_time, end_time, is_active")
-        .eq("coach_id", coach.id)
-        .eq("is_active", true)
-        .order("weekday", { ascending: true })
-        .order("start_time", { ascending: true });
-      if (error) throw error;
-      res.json(data || []);
+      const data = await db.many(
+        `SELECT id, weekday, start_time, end_time, is_active
+           FROM coach_availability_rules
+          WHERE coach_id = $1 AND is_active = true
+          ORDER BY weekday ASC, start_time ASC`,
+        [coach.id],
+      );
+      res.json(data);
     } catch (err) {
       console.error("Get availability error:", err);
       res.status(500).json({ error: "取得可預約時段失敗" });
@@ -100,14 +108,14 @@ router.get(
         res.json([]);
         return;
       }
-      const { data, error } = await supabaseAdmin
-        .from("coach_time_off")
-        .select("id, start_at, end_at, reason")
-        .eq("coach_id", coach.id)
-        .gte("end_at", new Date().toISOString())
-        .order("start_at", { ascending: true });
-      if (error) throw error;
-      res.json(data || []);
+      const data = await db.many(
+        `SELECT id, start_at, end_at, reason
+           FROM coach_time_off
+          WHERE coach_id = $1 AND end_at >= $2
+          ORDER BY start_at ASC`,
+        [coach.id, new Date().toISOString()],
+      );
+      res.json(data);
     } catch (err) {
       console.error("Get time-off error:", err);
       res.status(500).json({ error: "取得休假資料失敗" });
@@ -155,15 +163,15 @@ router.put(
       if (googleCalendarId !== undefined)
         patch.google_calendar_id = googleCalendarId;
 
-      const { data, error } = await supabaseAdmin
-        .from("coach_profile")
-        .update(patch)
-        .eq("id", coachId)
-        .select(
-          "id, display_name, timezone, default_slot_minutes, buffer_minutes, booking_notice_hours, booking_window_days, cancellation_hours, is_active, google_calendar_id",
-        )
-        .single();
-      if (error) throw error;
+      // 空 patch:原本 PostgREST 不更新、回 0 列 → .single() 錯 → 500(規範 §6.2)
+      const set = patchSet(patch, COACH_PROFILE_PATCH_COLS, 2);
+      if (!set) throw new Error("更新教練設定:沒有任何欄位");
+      const data = await db.one(
+        `UPDATE coach_profile SET ${set.sql} WHERE id = $1
+         RETURNING id, display_name, timezone, default_slot_minutes, buffer_minutes, booking_notice_hours,
+                   booking_window_days, cancellation_hours, is_active, google_calendar_id`,
+        [coachId, ...set.values],
+      );
       res.json(data);
     } catch (err) {
       console.error("Update coach profile error:", err);
@@ -180,14 +188,12 @@ router.get(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const coachId = req.coach!.id;
-      const { data, error } = await supabaseAdmin
-        .from("coach_profile")
-        .select(
-          "id, user_id, display_name, timezone, default_slot_minutes, buffer_minutes, booking_notice_hours, booking_window_days, cancellation_hours, is_active, google_calendar_id",
-        )
-        .eq("id", coachId)
-        .single();
-      if (error) throw error;
+      const data = await db.one(
+        `SELECT id, user_id, display_name, timezone, default_slot_minutes, buffer_minutes, booking_notice_hours,
+                booking_window_days, cancellation_hours, is_active, google_calendar_id
+           FROM coach_profile WHERE id = $1`,
+        [coachId],
+      );
       res.json(data);
     } catch (err) {
       console.error("Get coach full profile error:", err);
@@ -215,18 +221,11 @@ router.post(
         res.status(400).json({ error: "參數錯誤" });
         return;
       }
-      const { data, error } = await supabaseAdmin
-        .from("coach_availability_rules")
-        .insert({
-          coach_id: coachId,
-          weekday,
-          start_time: startTime,
-          end_time: endTime,
-          is_active: true,
-        })
-        .select()
-        .single();
-      if (error) throw error;
+      const data = await db.one(
+        `INSERT INTO coach_availability_rules (coach_id, weekday, start_time, end_time, is_active)
+         VALUES ($1, $2, $3, $4, true) RETURNING *`,
+        [coachId, weekday, startTime, endTime],
+      );
       res.json(data);
     } catch (err) {
       console.error("Create availability error:", err);
@@ -249,14 +248,13 @@ router.put(
       if (startTime !== undefined) patch.start_time = startTime;
       if (endTime !== undefined) patch.end_time = endTime;
       if (isActive !== undefined) patch.is_active = isActive;
-      const { data, error } = await supabaseAdmin
-        .from("coach_availability_rules")
-        .update(patch)
-        .eq("id", id)
-        .eq("coach_id", req.coach!.id)
-        .select()
-        .single();
-      if (error) throw error;
+      // 空 patch / 0 列(不存在或不是這位教練的)/ id 格式錯 → 原本都是 .single() 錯 → 500
+      const set = patchSet(patch, AVAILABILITY_PATCH_COLS, 3);
+      if (!set) throw new Error("更新時段:沒有任何欄位");
+      const data = await db.one(
+        `UPDATE coach_availability_rules SET ${set.sql} WHERE id = $1 AND coach_id = $2 RETURNING *`,
+        [id, req.coach!.id, ...set.values],
+      );
       res.json(data);
     } catch (err) {
       console.error("Update availability error:", err);
@@ -273,12 +271,10 @@ router.delete(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const { id } = req.params;
-      const { error } = await supabaseAdmin
-        .from("coach_availability_rules")
-        .delete()
-        .eq("id", id)
-        .eq("coach_id", req.coach!.id);
-      if (error) throw error;
+      await db.query(`DELETE FROM coach_availability_rules WHERE id = $1 AND coach_id = $2`, [
+        id,
+        req.coach!.id,
+      ]);
       res.json({ success: true });
     } catch (err) {
       console.error("Delete availability error:", err);
@@ -300,17 +296,10 @@ router.post(
         res.status(400).json({ error: "起訖時間為必填" });
         return;
       }
-      const { data, error } = await supabaseAdmin
-        .from("coach_time_off")
-        .insert({
-          coach_id: coachId,
-          start_at: startAt,
-          end_at: endAt,
-          reason: reason || "",
-        })
-        .select()
-        .single();
-      if (error) throw error;
+      const data = await db.one(
+        `INSERT INTO coach_time_off (coach_id, start_at, end_at, reason) VALUES ($1, $2, $3, $4) RETURNING *`,
+        [coachId, startAt, endAt, reason || ""],
+      );
       res.json(data);
     } catch (err) {
       console.error("Create time-off error:", err);
@@ -327,12 +316,7 @@ router.delete(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const { id } = req.params;
-      const { error } = await supabaseAdmin
-        .from("coach_time_off")
-        .delete()
-        .eq("id", id)
-        .eq("coach_id", req.coach!.id);
-      if (error) throw error;
+      await db.query(`DELETE FROM coach_time_off WHERE id = $1 AND coach_id = $2`, [id, req.coach!.id]);
       res.json({ success: true });
     } catch (err) {
       console.error("Delete time-off error:", err);
@@ -353,12 +337,10 @@ router.get(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const coachId = req.coach!.id;
-      const { data, error } = await supabaseAdmin
-        .from("coach_profile")
-        .select("google_refresh_token, google_calendar_id")
-        .eq("id", coachId)
-        .single();
-      if (error) throw error;
+      const data = await db.one<{ google_refresh_token: string | null; google_calendar_id: string }>(
+        `SELECT google_refresh_token, google_calendar_id FROM coach_profile WHERE id = $1`,
+        [coachId],
+      );
       const connected = !!data.google_refresh_token;
       let valid = false;
       if (connected) valid = await verifyCoachToken(data.google_refresh_token!);
@@ -491,10 +473,12 @@ router.get(
         finish("no_refresh");
         return;
       }
-      await supabaseAdmin
-        .from("coach_profile")
-        .update({ google_refresh_token: refreshToken })
-        .eq("id", coachId);
+      // 原程式不看 update 的 error(失敗也回 connected)→ 保留:錯誤只記 log(規範 §4.2 ①)
+      try {
+        await db.query(`UPDATE coach_profile SET google_refresh_token = $2 WHERE id = $1`, [coachId, refreshToken]);
+      } catch (e) {
+        logger.error("Google callback 寫入 refresh_token 失敗", e as Error);
+      }
       finish("connected");
     } catch (err) {
       logger.error("Google callback 失敗", err as Error);
@@ -511,10 +495,12 @@ router.post(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const coachId = req.coach!.id;
-      await supabaseAdmin
-        .from("coach_profile")
-        .update({ google_refresh_token: null })
-        .eq("id", coachId);
+      // 原程式不看 update 的 error(失敗也回 success)→ 保留:錯誤只記 log
+      try {
+        await db.query(`UPDATE coach_profile SET google_refresh_token = NULL WHERE id = $1`, [coachId]);
+      } catch (e) {
+        console.error("Disconnect Google DB error:", e);
+      }
       res.json({ success: true });
     } catch (err) {
       console.error("Disconnect Google error:", err);
@@ -536,11 +522,16 @@ router.post(
 async function loadGoogleContext(
   coachId: number,
 ): Promise<CoachGoogleContext | null> {
-  const { data: profile } = await supabaseAdmin
-    .from("coach_profile")
-    .select("google_calendar_id, google_refresh_token, timezone")
-    .eq("id", coachId)
-    .single();
+  // 原 `.single()` 不看 error、`if (!profile) return null` → 查詢錯誤也當 null(規範 §4.2 ①)
+  let profile: { google_calendar_id: string; google_refresh_token: string | null; timezone: string } | null = null;
+  try {
+    profile = await db.maybeOne(
+      `SELECT google_calendar_id, google_refresh_token, timezone FROM coach_profile WHERE id = $1`,
+      [coachId],
+    );
+  } catch {
+    profile = null;
+  }
   if (!profile) return null;
   return {
     googleCalendarId: profile.google_calendar_id,
@@ -631,14 +622,16 @@ async function findLinkedBooking(
   coachId: number,
   eventId: string,
 ): Promise<{ id: number; user_id: number; start_at: string } | null> {
-  const { data } = await supabaseAdmin
-    .from("bookings")
-    .select("id, user_id, start_at")
-    .eq("google_event_id", eventId)
-    .eq("coach_id", coachId)
-    .in("status", ["pending", "confirmed"])
-    .maybeSingle();
-  return (data as { id: number; user_id: number; start_at: string } | null) || null;
+  // 原 `.maybeSingle()` 不看 error:多列 / 查詢錯誤 → 當作沒有對應預約(規範 §4.2 ①)
+  try {
+    return await db.maybeOne<{ id: number; user_id: number; start_at: string }>(
+      `SELECT id, user_id, start_at FROM bookings
+        WHERE google_event_id = $1 AND coach_id = $2 AND status IN ('pending', 'confirmed')`,
+      [eventId, coachId],
+    );
+  } catch {
+    return null;
+  }
 }
 
 const fmtEventTime = (iso: string, tz: string): string =>
@@ -754,10 +747,12 @@ router.patch(
       if (linked && changesTime) {
         const newStart = new Date(parsed.value.start!).toISOString();
         const newEnd = new Date(parsed.value.end!).toISOString();
-        await supabaseAdmin
-          .from("bookings")
-          .update({ start_at: newStart, end_at: newEnd })
-          .eq("id", linked.id);
+        // 原程式不看 update 的 error(Google 已改,照樣通知、回成功)→ 保留:錯誤只記 log
+        try {
+          await db.query(`UPDATE bookings SET start_at = $2, end_at = $3 WHERE id = $1`, [linked.id, newStart, newEnd]);
+        } catch (e) {
+          logger.error("後台日曆改期同步 bookings 失敗", e as Error);
+        }
         void createNotification({
           userId: linked.user_id,
           type: "booking_rescheduled",
@@ -805,16 +800,18 @@ router.delete(
       }
 
       if (linked) {
-        await supabaseAdmin
-          .from("bookings")
-          .update({
-            status: "cancelled",
-            cancelled_at: new Date().toISOString(),
-            cancelled_by: req.isAdmin ? "admin" : "coach",
-            coach_note: "教練自後台日曆移除此排程",
-            google_event_id: null,
-          })
-          .eq("id", linked.id);
+        // 原程式不看 update 的 error(Google 已刪,照樣通知、回成功)→ 保留:錯誤只記 log
+        try {
+          await db.query(
+            `UPDATE bookings
+                SET status = 'cancelled', cancelled_at = $2, cancelled_by = $3,
+                    coach_note = '教練自後台日曆移除此排程', google_event_id = NULL
+              WHERE id = $1`,
+            [linked.id, new Date().toISOString(), req.isAdmin ? "admin" : "coach"],
+          );
+        } catch (e) {
+          logger.error("後台日曆刪除同步取消 bookings 失敗", e as Error);
+        }
         void createNotification({
           userId: linked.user_id,
           type: "booking_cancelled",
