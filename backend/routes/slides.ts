@@ -9,7 +9,7 @@
  */
 
 import express, { Request, Response, Router } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db, patchSet, badInputAsNull } from "../db/index.js";
 import { authenticateToken, requireAdmin } from "../middleware/auth.js";
 import { logger } from "../utils/logger.js";
 import { isAllowedImageUrl, imageUrlErrorMessage } from "../utils/imageUrl.js";
@@ -20,6 +20,11 @@ import {
 } from "../utils/imageStorage.js";
 
 const router: Router = express.Router();
+
+/** patchSet 白名單 */
+const TESTIMONIAL_CONFIG_PATCH_COLS = ["interval_ms", "is_published", "card_layout"] as const;
+const TESTIMONIAL_PATCH_COLS = ["name", "achievement", "quote", "sort_order", "is_active", "image_url"] as const;
+const GALLERY_PATCH_COLS = ["caption", "sort_order", "is_active", "image_url"] as const;
 
 /** image_url 是 NOT NULL 欄位 — 新增時必須有值且合法 */
 const isValidSlideImage = (url: unknown): boolean =>
@@ -35,14 +40,13 @@ const isValidSlideImage = (url: unknown): boolean =>
  */
 router.get("/testimonials", async (_req: Request, res: Response): Promise<void> => {
   try {
-    const { data, error } = await supabaseAdmin
-      .from("testimonial_slides")
-      .select("id, image_url, name, achievement, quote, sort_order")
-      .eq("is_active", true)
-      .order("sort_order", { ascending: true });
-
-    if (error) throw error;
-    res.json(data || []);
+    const data = await db.many(
+      `SELECT id, image_url, name, achievement, quote, sort_order
+         FROM testimonial_slides
+        WHERE is_active = true
+        ORDER BY sort_order ASC`,
+    );
+    res.json(data);
   } catch (err) {
     console.error("Get testimonial slides error:", err);
     res.status(500).json({ error: "取得學員見證失敗" });
@@ -55,13 +59,8 @@ router.get("/testimonials", async (_req: Request, res: Response): Promise<void> 
  */
 router.get("/testimonials/config", async (_req: Request, res: Response): Promise<void> => {
   try {
-    const { data, error } = await supabaseAdmin
-      .from("testimonial_config")
-      .select("interval_ms, is_published, card_layout")
-      .eq("id", 1)
-      .single();
-
-    if (error) throw error;
+    // 0 列 → 舊 single() 報錯 → 500;db.one 同樣 throw
+    const data = await db.one(`SELECT interval_ms, is_published, card_layout FROM testimonial_config WHERE id = 1`);
     res.json(data || { interval_ms: 4000, is_published: true, card_layout: "portrait" });
   } catch (err) {
     console.error("Get testimonial config error:", err);
@@ -75,14 +74,13 @@ router.get("/testimonials/config", async (_req: Request, res: Response): Promise
  */
 router.get("/gallery", async (_req: Request, res: Response): Promise<void> => {
   try {
-    const { data, error } = await supabaseAdmin
-      .from("gallery_slides")
-      .select("id, image_url, caption, sort_order")
-      .eq("is_active", true)
-      .order("sort_order", { ascending: true });
-
-    if (error) throw error;
-    res.json(data || []);
+    const data = await db.many(
+      `SELECT id, image_url, caption, sort_order
+         FROM gallery_slides
+        WHERE is_active = true
+        ORDER BY sort_order ASC`,
+    );
+    res.json(data);
   } catch (err) {
     console.error("Get gallery slides error:", err);
     res.status(500).json({ error: "取得相片輪播失敗" });
@@ -95,13 +93,7 @@ router.get("/gallery", async (_req: Request, res: Response): Promise<void> => {
  */
 router.get("/gallery/config", async (_req: Request, res: Response): Promise<void> => {
   try {
-    const { data, error } = await supabaseAdmin
-      .from("gallery_config")
-      .select("is_published")
-      .eq("id", 1)
-      .single();
-
-    if (error) throw error;
+    const data = await db.one(`SELECT is_published FROM gallery_config WHERE id = 1`);
     res.json(data || { is_published: true });
   } catch (err) {
     console.error("Get gallery config error:", err);
@@ -123,13 +115,8 @@ router.get(
   requireAdmin,
   async (_req: Request, res: Response): Promise<void> => {
     try {
-      const { data, error } = await supabaseAdmin
-        .from("testimonial_slides")
-        .select("*")
-        .order("sort_order", { ascending: true });
-
-      if (error) throw error;
-      res.json(data || []);
+      const data = await db.many(`SELECT * FROM testimonial_slides ORDER BY sort_order ASC`);
+      res.json(data);
     } catch (err) {
       console.error("Get all testimonial slides error:", err);
       res.status(500).json({ error: "取得學員見證失敗" });
@@ -154,20 +141,12 @@ router.post(
         return;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("testimonial_slides")
-        .insert({
-          image_url: imageUrl,
-          name: name || "",
-          achievement: achievement || "",
-          quote: quote || "",
-          sort_order: sortOrder ?? 0,
-          is_active: true,
-        })
-        .select()
-        .single();
-
-      if (error) throw error;
+      const data = await db.one<Record<string, unknown> & { id: number; image_url: string }>(
+        `INSERT INTO testimonial_slides (image_url, name, achievement, quote, sort_order, is_active)
+         VALUES ($1, $2, $3, $4, $5, true)
+         RETURNING *`,
+        [imageUrl, name || "", achievement || "", quote || "", sortOrder ?? 0],
+      );
 
       // 拿到 id 後把暫存圖搬到 `{id}/`
       if (data?.id) {
@@ -179,11 +158,12 @@ router.post(
             kind: "photo",
           });
           if (finalUrl !== data.image_url) {
-            await supabaseAdmin
-              .from("testimonial_slides")
-              .update({ image_url: finalUrl })
-              .eq("id", data.id);
-            data.image_url = finalUrl;
+            try {
+              await db.query(`UPDATE testimonial_slides SET image_url = $2 WHERE id = $1`, [data.id, finalUrl ?? null]);
+            } catch {
+              // 原程式不看這個 update 的 error,照樣回搬好的網址
+            }
+            data.image_url = finalUrl as string;
           }
         } catch (imgErr) {
           logger.error("見證照片 finalize 失敗", imgErr as Error, { id: data.id });
@@ -208,13 +188,7 @@ router.get(
   requireAdmin,
   async (_req: Request, res: Response): Promise<void> => {
     try {
-      const { data, error } = await supabaseAdmin
-        .from("testimonial_config")
-        .select("*")
-        .eq("id", 1)
-        .single();
-
-      if (error) throw error;
+      const data = await db.one(`SELECT * FROM testimonial_config WHERE id = 1`);
       res.json(data || { id: 1, interval_ms: 4000, is_published: true, card_layout: "portrait" });
     } catch (err) {
       console.error("Get testimonial config (admin) error:", err);
@@ -255,14 +229,10 @@ router.put(
         updateData.card_layout = cardLayout;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("testimonial_config")
-        .update(updateData)
-        .eq("id", 1)
-        .select()
-        .single();
-
-      if (error) throw error;
+      // 空 PATCH → 舊程式 single() 報 PGRST116 → 500;這裡同樣 throw → 500
+      const set = patchSet(updateData, TESTIMONIAL_CONFIG_PATCH_COLS, 1);
+      if (!set) throw new Error("testimonial_config 更新:沒有任何欄位");
+      const data = await db.one(`UPDATE testimonial_config SET ${set.sql} WHERE id = 1 RETURNING *`, set.values);
       res.json(data);
     } catch (err) {
       console.error("Update testimonial config error:", err);
@@ -298,11 +268,10 @@ router.put(
 
       let previousImage: string | null = null;
       if (imageUrl !== undefined) {
-        const { data: prev } = await supabaseAdmin
-          .from("testimonial_slides")
-          .select("image_url")
-          .eq("id", id)
-          .single();
+        // 原程式不看 error(查不到 / id 格式錯 → prev = null)
+        const prev = await badInputAsNull(
+          db.maybeOne<{ image_url: string }>(`SELECT image_url FROM testimonial_slides WHERE id = $1`, [id]),
+        );
         previousImage = prev?.image_url ?? null;
 
         updateData.image_url = await finalizeImageUrl({
@@ -313,14 +282,10 @@ router.put(
         });
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("testimonial_slides")
-        .update(updateData)
-        .eq("id", id)
-        .select()
-        .single();
-
-      if (error) throw error;
+      // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;db.one 0 列同樣 throw → 500
+      const set = patchSet(updateData, TESTIMONIAL_PATCH_COLS, 2);
+      if (!set) throw new Error("testimonial_slides 更新:沒有任何欄位");
+      const data = await db.one(`UPDATE testimonial_slides SET ${set.sql} WHERE id = $1 RETURNING *`, [id, ...set.values]);
 
       if (imageUrl !== undefined) {
         await replaceCleanup(previousImage, updateData.image_url);
@@ -345,12 +310,7 @@ router.delete(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const { id } = req.params;
-      const { error } = await supabaseAdmin
-        .from("testimonial_slides")
-        .delete()
-        .eq("id", id);
-
-      if (error) throw error;
+      await db.query(`DELETE FROM testimonial_slides WHERE id = $1`, [id]);
 
       // 硬刪除 → 連整個 `content-images/{id}/` 資料夾一起清掉
       await deleteEntityImages("testimonial", String(id));
@@ -377,13 +337,8 @@ router.get(
   requireAdmin,
   async (_req: Request, res: Response): Promise<void> => {
     try {
-      const { data, error } = await supabaseAdmin
-        .from("gallery_slides")
-        .select("*")
-        .order("sort_order", { ascending: true });
-
-      if (error) throw error;
-      res.json(data || []);
+      const data = await db.many(`SELECT * FROM gallery_slides ORDER BY sort_order ASC`);
+      res.json(data);
     } catch (err) {
       console.error("Get all gallery slides error:", err);
       res.status(500).json({ error: "取得相片輪播失敗" });
@@ -408,18 +363,12 @@ router.post(
         return;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("gallery_slides")
-        .insert({
-          image_url: imageUrl,
-          caption: caption || "",
-          sort_order: sortOrder ?? 0,
-          is_active: true,
-        })
-        .select()
-        .single();
-
-      if (error) throw error;
+      const data = await db.one<Record<string, unknown> & { id: number; image_url: string }>(
+        `INSERT INTO gallery_slides (image_url, caption, sort_order, is_active)
+         VALUES ($1, $2, $3, true)
+         RETURNING *`,
+        [imageUrl, caption || "", sortOrder ?? 0],
+      );
 
       // 拿到 id 後把暫存圖搬到 `gallery_{id}/`
       if (data?.id) {
@@ -431,11 +380,12 @@ router.post(
             kind: "photo",
           });
           if (finalUrl !== data.image_url) {
-            await supabaseAdmin
-              .from("gallery_slides")
-              .update({ image_url: finalUrl })
-              .eq("id", data.id);
-            data.image_url = finalUrl;
+            try {
+              await db.query(`UPDATE gallery_slides SET image_url = $2 WHERE id = $1`, [data.id, finalUrl ?? null]);
+            } catch {
+              // 原程式不看這個 update 的 error,照樣回搬好的網址
+            }
+            data.image_url = finalUrl as string;
           }
         } catch (imgErr) {
           logger.error("輪播相片 finalize 失敗", imgErr as Error, { id: data.id });
@@ -460,13 +410,7 @@ router.get(
   requireAdmin,
   async (_req: Request, res: Response): Promise<void> => {
     try {
-      const { data, error } = await supabaseAdmin
-        .from("gallery_config")
-        .select("*")
-        .eq("id", 1)
-        .single();
-
-      if (error) throw error;
+      const data = await db.one(`SELECT * FROM gallery_config WHERE id = 1`);
       res.json(data || { id: 1, is_published: true });
     } catch (err) {
       console.error("Get gallery config (admin) error:", err);
@@ -487,14 +431,10 @@ router.put(
     try {
       const { isPublished } = req.body;
 
-      const { data, error } = await supabaseAdmin
-        .from("gallery_config")
-        .update({ is_published: isPublished })
-        .eq("id", 1)
-        .select()
-        .single();
-
-      if (error) throw error;
+      // isPublished 沒給 → 原本 supabase-js 丟掉該鍵 = 空 PATCH → single() PGRST116 → 500
+      const set = patchSet({ is_published: isPublished }, ["is_published"], 1);
+      if (!set) throw new Error("gallery_config 更新:沒有任何欄位");
+      const data = await db.one(`UPDATE gallery_config SET ${set.sql} WHERE id = 1 RETURNING *`, set.values);
       res.json(data);
     } catch (err) {
       console.error("Update gallery config error:", err);
@@ -528,11 +468,10 @@ router.put(
 
       let previousImage: string | null = null;
       if (imageUrl !== undefined) {
-        const { data: prev } = await supabaseAdmin
-          .from("gallery_slides")
-          .select("image_url")
-          .eq("id", id)
-          .single();
+        // 原程式不看 error(查不到 / id 格式錯 → prev = null)
+        const prev = await badInputAsNull(
+          db.maybeOne<{ image_url: string }>(`SELECT image_url FROM gallery_slides WHERE id = $1`, [id]),
+        );
         previousImage = prev?.image_url ?? null;
 
         updateData.image_url = await finalizeImageUrl({
@@ -543,14 +482,10 @@ router.put(
         });
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("gallery_slides")
-        .update(updateData)
-        .eq("id", id)
-        .select()
-        .single();
-
-      if (error) throw error;
+      // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;db.one 0 列同樣 throw → 500
+      const set = patchSet(updateData, GALLERY_PATCH_COLS, 2);
+      if (!set) throw new Error("gallery_slides 更新:沒有任何欄位");
+      const data = await db.one(`UPDATE gallery_slides SET ${set.sql} WHERE id = $1 RETURNING *`, [id, ...set.values]);
 
       if (imageUrl !== undefined) {
         await replaceCleanup(previousImage, updateData.image_url);
@@ -575,12 +510,7 @@ router.delete(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const { id } = req.params;
-      const { error } = await supabaseAdmin
-        .from("gallery_slides")
-        .delete()
-        .eq("id", id);
-
-      if (error) throw error;
+      await db.query(`DELETE FROM gallery_slides WHERE id = $1`, [id]);
 
       // 硬刪除 → 連整個 `content-images/gallery_{id}/` 資料夾一起清掉
       await deleteEntityImages("gallery", String(id));
