@@ -515,7 +515,6 @@ W6(檔案儲存)補的規則(`lib/media.ts`、`lib/fakeStorage.ts`、`lib/compar
 | KD-09 | `routes/chatCron.ts`「舊對話有沒有訊息」 | 逐列撈訊息、被截在 1000 列 → 訊息多於 1000 則的舊對話被誤判成空對話,**連訊息一起刪掉**(FK CASCADE) | `SELECT DISTINCT conversation_id`、不截 | ✅ G1(假資料規模看不出,靠審查) |
 | KD-10 | `routes/bookings.ts` `loadBusyIntervals` | 不看 error:查詢失敗 = 當作沒有忙碌區間 → 可能重複預約 | 錯誤往外丟 → 500(§4.2 ②) | ✅ G1(只在錯誤路徑,靠審查) |
 | KD-11 | 多步寫入改成交易:`notes.ts` 搬移頁面(本頁 + 子樹 ancestors)、刪頁(本頁 + 子樹);`feedback.ts` 建串(串 + 首則訊息)、刪整串(圖 / 訊息 / 串) | 逐條非交易:中途失敗留下半搬移的樹 / 空串;notes 子樹 > 300 頁時**本頁已搬、子樹沒動**就回 400 | `db.tx`:中途失敗整筆回滾;子樹過大 → 回滾後回 400(本頁不動) | ✅ G4(正常路徑相同;錯誤路徑靠審查) |
-
 | KD-12 | `routes/imageCron.ts` 孤兒掃描的引用集合(原 `collectSourceRefs`,P-21) | 每頁一條 `LIMIT 1000 OFFSET n`、**沒有 ORDER BY** → 掃描期間有刪除 / 更新時頁與頁之間位移、漏讀列 → 漏掉的引用 = **仍在使用的圖被當孤兒刪掉**(不可逆) | 每張來源表**單一查詢**一次讀完(同一快照,不會漏也不會重複);`LIMIT 10001`,超過 1 萬列照舊放棄整個掃描(安全閥) | ✅ W6(≤ 1000 列與舊程式相同,對照全過;超過一頁 + 掃描中刪列 → `storage/__tests__/cron.test.ts`,含舊分頁會漏讀的示範) |
 | KD-13 | `routes/chatCron.ts` 過期訊息清理(P-13) | 撈 1000 則(PostgREST 上限)只刪這些的圖檔,接著 `DELETE … WHERE expires_at < now` 刪**全部**過期列 → 超過 1000 則時其餘訊息的圖檔永遠留在磁碟(chat-images 不在 imageCron 範圍) | 每批「撈 1000 則(ORDER BY id)→ 刪檔 → 依 id 刪這批列」反覆到沒有為止(上限 200 批 / 次);`messagesDeleted` = 總則數 | ✅ W6(≤ 1000 則與舊程式相同;1500 則 → `storage/__tests__/cron.test.ts`) |
 

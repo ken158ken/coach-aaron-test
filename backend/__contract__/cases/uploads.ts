@@ -35,6 +35,8 @@ export default defineCases("uploads", [
     multipart: { files: [png("file", PNG_D)] } },
   { name: "W6 正式上傳 site-content site_hero image", as: "admin", method: "POST", path: "/api/uploads/site-content/hero?kind=image", write: true,
     multipart: { files: [png("file", PNG_A)] } },
+  { name: "W6 暫存上傳 超過 5 MB → 400(multer LIMIT_FILE_SIZE),不落檔", as: "admin", method: "POST", path: "/api/uploads/course/temp", write: true, expectStatus: 400,
+    multipart: { files: [{ field: "file", filename: "big.png", contentType: "image/png", data: "x".repeat(5 * 1024 * 1024 + 1) }] } },
   { name: "W6 正式上傳 壞圖(宣稱 image/png、內容是 HTML)→ sharp 失敗 → 500,不落檔", as: "admin", method: "POST", path: "/api/uploads/course/12", write: true, expectStatus: 500,
     multipart: { files: [{ field: "file", filename: "x.png", contentType: "image/png", data: "<html><script>alert(1)</script></html>" }] } },
 ]);

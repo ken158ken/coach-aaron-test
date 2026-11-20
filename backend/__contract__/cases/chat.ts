@@ -128,6 +128,8 @@ export default defineCases("chat", [
     multipart: { fields: { content: "看這張" }, files: [png("image", PNG_B, "照片.png")] }, ...PARALLEL_NOTIFICATIONS },
   { name: "W6 傳圖片 不支援的格式(fileFilter 略過檔案)+ 沒文字 → 400", as: "member", method: "POST", path: `/api/chat/conversations/${C1}/messages`, write: true, expectStatus: 400,
     multipart: { files: [{ field: "image", filename: "a.svg", contentType: "image/svg+xml", data: "<svg xmlns=\"http://www.w3.org/2000/svg\"/>" }] } },
+  { name: "W6 傳圖片 超過 5 MB(multer LIMIT_FILE_SIZE 走全域錯誤處理 → 500,既有行為)→ 不落檔", as: "member", method: "POST", path: `/api/chat/conversations/${C1}/messages`, write: true, expectStatus: 500,
+    multipart: { fields: { content: "大圖" }, files: [{ field: "image", filename: "big.png", contentType: "image/png", data: "x".repeat(5 * 1024 * 1024 + 1) }] } },
   { name: "W6 傳圖片 非成員 → 403(不落檔)", as: "empty", method: "POST", path: `/api/chat/conversations/${C1}/messages`, write: true, expectStatus: 403,
     multipart: { files: [png("image", PNG_C)] } },
 ]);

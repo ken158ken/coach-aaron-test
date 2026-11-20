@@ -20,6 +20,7 @@ import { Gateway } from "../lib/gateway.js";
 import { ensureBaseline, BASELINE_DIR } from "../lib/apps.js";
 import { sides } from "../lib/dbstate.js";
 import { newCtx, normalize, deepDiff, setFreshSince, compareRowSets, type Diff } from "../lib/compare.js";
+import { OLD_MEDIA_BASE, NEW_MEDIA_BASE } from "../lib/media.js";
 
 const env = devEnv();
 const PORT_BASE = Number(env.CONTRACT_PORT_BASE || 55432);
@@ -159,7 +160,12 @@ async function main() {
     const [fpO0, fpC0] = await Promise.all([db.oracle.fingerprint(), db.cand.fingerprint()]);
     const knownUuids = await db.oracle.uuidsInFixtures();
     const changed = (a: Record<string, string>, b: Record<string, string>) => Object.keys(b).filter((t) => a[t] !== b[t]).sort();
-    if (changed(fpO0, fpC0).length) throw new Error("oracle 與 cand 起始資料不同——重跑 dev/scripts/up.sh");
+    // W6:cand 的自家檔案網址已改寫成新網址 → 指紋不同的表以各自前綴正規化逐列比(同 run.ts)
+    for (const t of changed(fpO0, fpC0)) {
+      const [dO, dN] = await Promise.all([db.oracle.dump(t), db.cand.dump(t)]);
+      if (compareRowSets(dO, dN, newCtx(runStart, new Set(), [OLD_MEDIA_BASE]), newCtx(runStart, new Set(), [NEW_MEDIA_BASE]), t).length)
+        throw new Error(`oracle 與 cand 起始資料不同(${t})——重跑 dev/scripts/up.sh`);
+    }
 
     for (const s of SCENARIOS) {
       await Promise.all([db.oracle.reset(), db.cand.reset()]);
