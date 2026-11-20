@@ -6,7 +6,7 @@
  */
 
 import express, { Request, Response, Router } from "express";
-import { supabaseAdmin } from "../config/supabase.js";
+import { db, patchSet, sqlIdentList, badInputAsNull } from "../db/index.js";
 import {
   authenticateToken,
   requireAdmin,
@@ -55,6 +55,39 @@ const COURSE_IMAGE_FIELDS = [
   { column: "course_thumbnail_url", kind: "cover", label: "課程封面" },
   { column: "course_banner_url", kind: "banner", label: "課程橫幅" },
 ] as const;
+const COURSE_IMAGE_COLUMNS = COURSE_IMAGE_FIELDS.map((f) => f.column);
+
+/** AEO 欄位裡的 jsonb 欄(其餘是 text) */
+const COURSE_AEO_JSONB = ["key_points", "key_points_en", "faq", "faq_en", "related_article_ids"];
+
+/** jsonb 欄位的值:undefined 原樣(patchSet 略過)、null → SQL NULL、其餘 db.json */
+function jsonbParam(v: unknown): unknown {
+  return v === undefined || v === null ? v : db.json(v);
+}
+
+/** AEO 更新物件 → jsonb 欄位包 db.json(鍵不變) */
+function aeoParams(updates: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(updates)) out[k] = COURSE_AEO_JSONB.includes(k) ? jsonbParam(v) : v;
+  return out;
+}
+
+/** PUT 可更新的欄位(patchSet 白名單 = 原 allowedFields 對應的實際欄位 + AEO 欄位) */
+const COURSE_PATCH_COLS = [
+  "course_title", "course_slug", "course_description", "course_content", "course_video_url",
+  "course_thumbnail_url", "course_banner_url", "course_level", "course_category", "course_keywords",
+  "price", "currency", "access_duration_days", "status",
+  "seo_title", "seo_description", "seo_keywords", "seo_title_en", "seo_description_en", "seo_keywords_en",
+  ...COURSE_AEO_FIELDS,
+] as const;
+
+/** 新增後回寫的欄位(圖片 finalize + 內文插圖) */
+const COURSE_FINALIZE_COLS = ["course_thumbnail_url", "course_banner_url", "course_content"] as const;
+
+/** 評論 + 作者(原 select `*, users:user_id (display_name, avatar_url)`) */
+const REVIEW_USERS_EMBED = `(SELECT to_jsonb(u) FROM (
+           SELECT users.display_name, users.avatar_url FROM users WHERE users.user_id = r.user_id
+         ) u) AS users`;
 
 // ===== 公開 API =====
 
@@ -68,14 +101,9 @@ router.get(
   optionalAuth,
   async (req: Request, res: Response): Promise<void> => {
     try {
-      const { data, error } = await supabaseAdmin
-        .from("courses")
-        .select("*")
-        .eq("status", "published")
-        .is("deleted_at", null)
-        .order("created_at", { ascending: false });
-
-      if (error) throw error;
+      const data = await db.many(
+        `SELECT * FROM courses WHERE status = 'published' AND deleted_at IS NULL ORDER BY created_at DESC`,
+      );
 
       // select * 在 041 未貼時不含 AEO 欄位 → 補 null，回應形狀固定
       fillMissingFields((data || []) as Record<string, unknown>[], COURSE_AEO_FIELDS);
@@ -83,10 +111,13 @@ router.get(
       // 若已登入，附加該使用者的售價可見性
       const userId = req.user?.userId ? Number(req.user.userId) : null;
       if (userId && data) {
-        const { data: vis } = await supabaseAdmin
-          .from("user_course_price_visibility")
-          .select("course_id, show_price")
-          .eq("user_id", userId);
+        // 舊程式不看 error(查不到 = 全部 false)→ 失敗當作空清單
+        const vis = await db
+          .many<{ course_id: number; show_price: boolean }>(
+            `SELECT course_id, show_price FROM user_course_price_visibility WHERE user_id = $1`,
+            [userId],
+          )
+          .catch(() => null);
 
         const visMap = new Map(
           (vis || []).map((v: { course_id: number; show_price: boolean }) => [
@@ -122,15 +153,14 @@ router.get(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const { id } = req.params;
-      const { data, error } = await supabaseAdmin
-        .from("courses")
-        .select("*")
-        .eq("course_id", id)
-        .eq("status", "published")
-        .is("deleted_at", null)
-        .single();
+      const data = await badInputAsNull(
+        db.maybeOne<Record<string, unknown>>(
+          `SELECT * FROM courses WHERE course_id = $1 AND status = 'published' AND deleted_at IS NULL`,
+          [id],
+        ),
+      );
 
-      if (error || !data) {
+      if (!data) {
         res.status(404).json({ error: "課程不存在" });
         return;
       }
@@ -140,12 +170,13 @@ router.get(
       // 若已登入，附加售價可見性
       const userId = req.user?.userId ? Number(req.user.userId) : null;
       if (userId) {
-        const { data: vis } = await supabaseAdmin
-          .from("user_course_price_visibility")
-          .select("show_price")
-          .eq("user_id", userId)
-          .eq("course_id", id)
-          .single();
+        // 舊程式不看 error(查不到 = false)
+        const vis = await db
+          .maybeOne<{ show_price: boolean }>(
+            `SELECT show_price FROM user_course_price_visibility WHERE user_id = $1 AND course_id = $2`,
+            [userId, id],
+          )
+          .catch(() => null);
 
         res.json({ ...data, show_price: vis?.show_price ?? false });
         return;
@@ -177,20 +208,14 @@ router.get(
         return;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("course_reviews")
-        .select(
-          `
-        *,
-        users:user_id (display_name, avatar_url)
-      `,
-        )
-        .eq("course_id", idValidation.numericValue)
-        .eq("is_visible", true)
-        .is("deleted_at", null)
-        .order("created_at", { ascending: false });
-
-      if (error) throw error;
+      const data = await db.many(
+        `SELECT r.*,
+                ${REVIEW_USERS_EMBED}
+           FROM course_reviews r
+          WHERE r.course_id = $1 AND r.is_visible = true AND r.deleted_at IS NULL
+          ORDER BY r.created_at DESC`,
+        [idValidation.numericValue],
+      );
 
       // 消毒輸出內容，防止儲存型 XSS
       const sanitizedData = data
@@ -297,33 +322,26 @@ router.post(
       const validatedRating = Number(ratingValidation.sanitizedValue);
 
       // 檢查用戶是否已評論過此課程
-      const { data: existingReview } = await supabaseAdmin
-        .from("course_reviews")
-        .select("review_id")
-        .eq("course_id", courseId)
-        .eq("user_id", userId)
-        .is("deleted_at", null)
-        .single();
+      // 舊程式 .single() 不看 error:0 列或多列都當作「沒有評論過」→ 這裡只有剛好 1 列才算
+      const existingRows = await db.many<{ review_id: number }>(
+        `SELECT review_id FROM course_reviews WHERE course_id = $1 AND user_id = $2 AND deleted_at IS NULL`,
+        [courseId, userId],
+      );
+      const existingReview = existingRows.length === 1 ? existingRows[0] : null;
 
       if (existingReview) {
         // 更新現有評論
-        const { data, error } = await supabaseAdmin
-          .from("course_reviews")
-          .update({
-            rating: validatedRating,
-            comment: sanitizedComment,
-            updated_at: new Date().toISOString(),
-          })
-          .eq("review_id", existingReview.review_id)
-          .select(
-            `
-            *,
-            users:user_id (display_name, avatar_url)
-          `,
-          )
-          .single();
-
-        if (error) throw error;
+        const data = await db.one(
+          `WITH r AS (
+             UPDATE course_reviews SET rating = $2, comment = $3, updated_at = $4
+              WHERE review_id = $1
+             RETURNING *
+           )
+           SELECT r.*,
+                  ${REVIEW_USERS_EMBED}
+             FROM r`,
+          [existingReview.review_id, validatedRating, sanitizedComment, new Date().toISOString()],
+        );
 
         logger.info("Course review updated", {
           userId,
@@ -334,24 +352,19 @@ router.post(
         res.json(data);
       } else {
         // 新增評論
-        const { data, error } = await supabaseAdmin
-          .from("course_reviews")
-          .insert({
-            course_id: courseId,
-            user_id: userId,
-            rating: validatedRating,
-            comment: sanitizedComment,
-            is_visible: true,
-          })
-          .select(
-            `
-            *,
-            users:user_id (display_name, avatar_url)
-          `,
-          )
-          .single();
-
-        if (error) throw error;
+        // 註:雲端 course_reviews.user_course_id 是 NOT NULL 且無預設值,這裡(與舊程式相同)沒給
+        // → 23502 → 500。既有 bug,修法(要從 user_courses 找哪一筆)不明確 → 保留原行為、已回報。
+        const data = await db.one(
+          `WITH r AS (
+             INSERT INTO course_reviews (course_id, user_id, rating, comment, is_visible)
+             VALUES ($1, $2, $3, $4, true)
+             RETURNING *
+           )
+           SELECT r.*,
+                  ${REVIEW_USERS_EMBED}
+             FROM r`,
+          [courseId, userId, validatedRating, sanitizedComment],
+        );
 
         // 更新課程評分統計
         await updateCourseRatingStats(courseId);
@@ -378,24 +391,19 @@ router.post(
 async function updateCourseRatingStats(courseId: number): Promise<void> {
   try {
     // 計算平均評分和評論數
-    const { data: reviews } = await supabaseAdmin
-      .from("course_reviews")
-      .select("rating")
-      .eq("course_id", courseId)
-      .eq("is_visible", true)
-      .is("deleted_at", null);
+    const reviews = await db.many<{ rating: number }>(
+      `SELECT rating FROM course_reviews WHERE course_id = $1 AND is_visible = true AND deleted_at IS NULL`,
+      [courseId],
+    );
 
-    if (reviews && reviews.length > 0) {
+    if (reviews.length > 0) {
       const totalRating = reviews.reduce((sum, r) => sum + r.rating, 0);
       const avgRating = totalRating / reviews.length;
 
-      await supabaseAdmin
-        .from("courses")
-        .update({
-          rating_average: Math.round(avgRating * 10) / 10,
-          rating_count: reviews.length,
-        })
-        .eq("course_id", courseId);
+      await db.query(
+        `UPDATE courses SET rating_average = $2, rating_count = $3 WHERE course_id = $1`,
+        [courseId, Math.round(avgRating * 10) / 10, reviews.length],
+      );
     }
   } catch (err) {
     console.error("Update course rating stats error:", err);
@@ -414,13 +422,7 @@ router.get(
   requireAdmin,
   async (req: Request, res: Response): Promise<void> => {
     try {
-      const { data, error } = await supabaseAdmin
-        .from("courses")
-        .select("*")
-        .is("deleted_at", null)
-        .order("created_at", { ascending: false });
-
-      if (error) throw error;
+      const data = await db.many(`SELECT * FROM courses WHERE deleted_at IS NULL ORDER BY created_at DESC`);
 
       fillMissingFields((data || []) as Record<string, unknown>[], COURSE_AEO_FIELDS);
 
@@ -477,34 +479,34 @@ router.post(
         return;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("courses")
-        .insert({
-          course_title,
-          course_slug,
-          course_description,
-          course_content,
-          course_video_url,
-          course_thumbnail_url,
-          course_banner_url,
-          course_level: course_level || "beginner",
-          course_category: category,
-          course_keywords: keywords,
-          price: price || 0,
-          currency: currency || "TWD",
-          access_duration_days,
-          status: status || "draft",
-          ...aeo.updates,
-        })
-        .select()
-        .single();
-
-      // 041 還沒貼就送了 AEO 欄位 → 明確 503，而不是籠統的「新增課程失敗」
-      if (error && aeo.touched && isUndefinedColumn(error)) {
-        res.status(503).json({ error: AEO_MIGRATION_HINT });
-        return;
+      // 欄位清單 = 原物件可能出現的所有鍵;沒給(undefined)的欄位在雲端 schema 的預設值都是 NULL
+      // (course_level / price / currency / status 原程式一定會給值)→ `?? null`
+      const a = aeoParams(aeo.updates as Record<string, unknown>);
+      let data: Record<string, any>;
+      try {
+        data = await db.one(
+          `INSERT INTO courses (course_title, course_slug, course_description, course_content, course_video_url,
+                                course_thumbnail_url, course_banner_url, course_level, course_category, course_keywords,
+                                price, currency, access_duration_days, status,
+                                answer_summary, answer_summary_en, key_points, key_points_en, faq, faq_en, related_article_ids)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                   $15, $16, $17::jsonb, $18::jsonb, $19::jsonb, $20::jsonb, $21::jsonb)
+           RETURNING *`,
+          [course_title ?? null, course_slug ?? null, course_description ?? null, course_content ?? null,
+            course_video_url ?? null, course_thumbnail_url ?? null, course_banner_url ?? null,
+            course_level || "beginner", category ?? null, keywords ?? null,
+            price || 0, currency || "TWD", access_duration_days ?? null, status || "draft",
+            a.answer_summary ?? null, a.answer_summary_en ?? null, a.key_points ?? null, a.key_points_en ?? null,
+            a.faq ?? null, a.faq_en ?? null, a.related_article_ids ?? null],
+        );
+      } catch (error) {
+        // 041 還沒貼就送了 AEO 欄位 → 明確 503，而不是籠統的「新增課程失敗」
+        if (aeo.touched && isUndefinedColumn(error)) {
+          res.status(503).json({ error: AEO_MIGRATION_HINT });
+          return;
+        }
+        throw error;
       }
-      if (error) throw error;
 
       // 拿到 course_id 後，把暫存圖片搬到 `{course_id}/` 正式路徑並回寫欄位
       if (data?.course_id) {
@@ -529,10 +531,10 @@ router.post(
           });
           if (html !== data.course_content) finalized.course_content = html;
           if (Object.keys(finalized).length > 0) {
-            await supabaseAdmin
-              .from("courses")
-              .update(finalized)
-              .eq("course_id", data.course_id);
+            const set = patchSet(finalized, COURSE_FINALIZE_COLS, 2);
+            if (set) {
+              await db.query(`UPDATE courses SET ${set.sql} WHERE course_id = $1`, [data.course_id, ...set.values]);
+            }
             Object.assign(data, finalized);
           }
         } catch (imgErr) {
@@ -545,10 +547,7 @@ router.post(
 
       // 為所有現存使用者建立售價可見性記錄（預設 false）
       try {
-        const { data: allUsers } = await supabaseAdmin
-          .from("users")
-          .select("user_id")
-          .is("deleted_at", null);
+        const allUsers = await db.many<{ user_id: number }>(`SELECT user_id FROM users WHERE deleted_at IS NULL`);
 
         if (allUsers && allUsers.length > 0 && data?.course_id) {
           const rows = allUsers.map((u: { user_id: number }) => ({
@@ -556,9 +555,14 @@ router.post(
             course_id: data.course_id,
             show_price: false,
           }));
-          await supabaseAdmin
-            .from("user_course_price_visibility")
-            .upsert(rows, { onConflict: "user_id,course_id" });
+          await db.query(
+            `INSERT INTO user_course_price_visibility (user_id, course_id, show_price)
+             SELECT user_id, course_id, show_price
+               FROM json_populate_recordset(null::user_course_price_visibility, $1::json)
+             ON CONFLICT (user_id, course_id) DO UPDATE
+               SET user_id = EXCLUDED.user_id, course_id = EXCLUDED.course_id, show_price = EXCLUDED.show_price`,
+            [db.json(rows)],
+          );
         }
       } catch (visErr) {
         logger.error("建立課程售價可見性記錄失敗", visErr as Error);
@@ -651,11 +655,10 @@ router.put(
       }
 
       // 撈舊狀態：用來判斷「更新已發布 / 下架」是否要通知 IndexNow
-      const { data: prevRow } = await supabaseAdmin
-        .from("courses")
-        .select("status")
-        .eq("course_id", id)
-        .single();
+      // 舊程式不看 error(查不到 / id 格式錯 = 沒有舊狀態)
+      const prevRow = await badInputAsNull(
+        db.maybeOne<{ status: string | null }>(`SELECT status FROM courses WHERE course_id = $1`, [id]),
+      );
       const prevStatus = (prevRow as { status?: string } | null)?.status;
 
       // 撈舊值，等 DB 更新成功後才刪舊檔（先刪會在更新失敗時留下壞連結）
@@ -664,11 +667,12 @@ router.put(
       );
       let previous: Record<string, unknown> = {};
       if (changedImageFields.length > 0) {
-        const { data: prev } = await supabaseAdmin
-          .from("courses")
-          .select(changedImageFields.map((f) => f.column).join(","))
-          .eq("course_id", id)
-          .single();
+        const prev = await badInputAsNull(
+          db.maybeOne(
+            `SELECT ${sqlIdentList(changedImageFields.map((f) => f.column), COURSE_IMAGE_COLUMNS)} FROM courses WHERE course_id = $1`,
+            [id],
+          ),
+        );
         previous = (prev as unknown as Record<string, unknown>) ?? {};
 
         for (const field of changedImageFields) {
@@ -690,19 +694,20 @@ router.put(
         });
       }
 
-      const { data, error } = await supabaseAdmin
-        .from("courses")
-        .update(updateData)
-        .eq("course_id", id)
-        .select()
-        .single();
-
-      // 041 還沒貼就送了 AEO 欄位 → 明確 503（貼完 SQL 再存一次即可）
-      if (error && aeo.touched && isUndefinedColumn(error)) {
-        res.status(503).json({ error: AEO_MIGRATION_HINT });
-        return;
+      // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;這裡同樣 throw → 500
+      let data: Record<string, any>;
+      try {
+        const set = patchSet(aeoParams(updateData as Record<string, unknown>), COURSE_PATCH_COLS, 2);
+        if (!set) throw new Error("更新課程:沒有任何欄位");
+        data = await db.one(`UPDATE courses SET ${set.sql} WHERE course_id = $1 RETURNING *`, [id, ...set.values]);
+      } catch (error) {
+        // 041 還沒貼就送了 AEO 欄位 → 明確 503（貼完 SQL 再存一次即可）
+        if (aeo.touched && isUndefinedColumn(error)) {
+          res.status(503).json({ error: AEO_MIGRATION_HINT });
+          return;
+        }
+        throw error;
       }
-      if (error) throw error;
 
       for (const field of changedImageFields) {
         await replaceCleanup(previous[field.column], updateData[field.column]);
@@ -739,19 +744,14 @@ router.get(
         return;
       }
 
-      let query = supabaseAdmin
-        .from("courses")
-        .select("course_id", { count: "exact", head: true })
-        .eq("course_slug", slug)
-        .is("deleted_at", null);
-
       // 編輯時排除自己
-      if (excludeId && typeof excludeId === "string") {
-        query = query.neq("course_id", excludeId);
-      }
-
-      const { count, error } = await query;
-      if (error) throw error;
+      const exclude = excludeId && typeof excludeId === "string" ? excludeId : null;
+      const count = await db.count(
+        `SELECT count(*) FROM courses
+          WHERE course_slug = $1 AND deleted_at IS NULL
+            AND ($2::int IS NULL OR course_id <> $2)`,
+        [slug, exclude],
+      );
 
       res.json({ exists: (count ?? 0) > 0 });
     } catch (err) {
@@ -774,18 +774,12 @@ router.delete(
       const { id } = req.params;
 
       // 先取 status：下架後要通知引擎回頭重抓
-      const { data: existing } = await supabaseAdmin
-        .from("courses")
-        .select("status")
-        .eq("course_id", id)
-        .single();
+      // 舊程式不看 error(查不到 / id 格式錯 = 沒有舊狀態)
+      const existing = await badInputAsNull(
+        db.maybeOne<{ status: string | null }>(`SELECT status FROM courses WHERE course_id = $1`, [id]),
+      );
 
-      const { error } = await supabaseAdmin
-        .from("courses")
-        .update({ deleted_at: new Date().toISOString() })
-        .eq("course_id", id);
-
-      if (error) throw error;
+      await db.query(`UPDATE courses SET deleted_at = $2 WHERE course_id = $1`, [id, new Date().toISOString()]);
 
       if ((existing as { status?: string } | null)?.status === "published") {
         await pingIndexNowBounded([courseUrl(id), sitemapUrl()]);
