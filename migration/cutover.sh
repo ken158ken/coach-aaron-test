@@ -59,7 +59,7 @@ while [[ $# -gt 0 ]]; do
 done
 case "$TARGET" in prod) CUT_HOME="$MIG_HOME/cutover" ;; drill) CUT_HOME="$MIG_HOME/cutover-drill" ;; *) die "--target 要 drill 或 prod" ;; esac
 install -d -m 700 "$CUT_HOME"
-RUN_ID="${RUN_ID:-$(ls -1 "$CUT_HOME" 2>/dev/null | LC_ALL=C sort | tail -1)}"
+RUN_ID="${RUN_ID:-$({ ls -1 "$CUT_HOME" 2>/dev/null | grep -v '^dryrun-' || true; } | LC_ALL=C sort | tail -1)}"   # dry-run 的目錄不當「上一個 run」
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 RUN_DIR="$CUT_HOME/$RUN_ID"; STATE="$RUN_DIR/state"
 if [[ -n "$MEDIA_ROOT_ARG" ]]; then MEDIA_ROOT_DIR="$MEDIA_ROOT_ARG"
@@ -102,8 +102,8 @@ s_preflight() {
     if [[ -n "$(ls -A "$MEDIA_ROOT_DIR" 2>/dev/null)" ]]; then PREREQ_MSG+=("演練 media 目錄不是空的:$MEDIA_ROOT_DIR(重來請先刪)"); fi
   else
     docker ps --format '{{.Names}}' | grep -qx aaron-db || { PREREQ_MSG+=("aaron-db 沒在跑(bash $AARON_DB_SH up)"); ok=0; }
-    if [[ $DRY == 1 ]]; then log "(dry-run)不查正式 aaron 庫(會檢查:public 是空的、collation = ICU en-US、session_replication_role 參數權)"
-    elif docker ps --format '{{.Names}}' | grep -qx aaron-db; then
+    # 正式 aaron 庫的檢查都是唯讀查詢 → dry-run 也照查
+    if docker ps --format '{{.Names}}' | grep -qx aaron-db; then
       local n; n=$(docker exec aaron-db psql -X -At -h /var/run/postgresql -U postgres -d aaron \
         -c "SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','v','S')" 2>/dev/null || echo "?")
       [[ "$n" == 0 ]] || PREREQ_MSG+=("正式 aaron 庫 public 不是空的($n 個物件)→ import 會停;確定要重來才用 --from import 並設 IMPORT_WIPE=1")
@@ -199,7 +199,7 @@ s_next() {
   2. 換上 pure-pg 程式與部署設定 → bash ~/aaron-coach/scripts/autodeploy.sh(green 驗過才換)
   3. 冒煙:smoke.sh + smoke-test.mjs + 人工清單(登入、預約、聊天即時、通知、回饋私有圖、上傳、匯出、cron)
   4. systemctl --user start aaron-autodeploy.timer;aaron-db.sh status(複寫 / 備份 timer)
-  5. 保留:$(dump_dir 2>/dev/null || echo '<dump>')、$STORAGE_OUT(最後的雲端匯出;30 天後依 §C.3 收尾)
+  5. 保留:$(cat "$RUN_DIR/dump" 2>/dev/null || echo '<最後的 dump 目錄>')、$STORAGE_OUT(最後的雲端匯出;30 天後依 §C.3 收尾)
 回退:bash migration/cutover.sh rollback-info
 NEXT
 }
@@ -231,11 +231,15 @@ case "$cmd" in
   rollback-info)
     cat <<'EOF'
 回退(plans/66 §C.3;docs/資料搬移.md §7):
+  0. 網站先停著(維護頁);切換後若已有新寫入要搬回雲端 → **在解凍之前**做(凍結只擋 anon / authenticated / service_role,
+     雲端 postgres 角色照樣可寫;解凍前搬完,舊版網站一上來就是最新資料):
+       AARON_REVERSE_CONFIRMED=yes-overwrite-cloud-public bash migration/reverse.sh run --from prod --to cloud \
+         --media-root ~/aaron-data/media --storage <切換日的 storage 目錄>   # 輸入 REVERSE;docs/資料搬移.md §7.2
+     檔案上傳要 service key 檔 ~/.config/aaron-coach/supabase-service-key(0600,read -rsp 存入;沿用舊值)
   1. bash migration/cutover.sh unfreeze                       # 雲端寫入權 GRANT 回去
   2. ~/aaron-coach/.env 改回舊值(SUPABASE_*),部署舊 tag(pre-pure-pg-20261121)→ autodeploy 一輪
   3. 正式 aaron 庫不用動(舊版不連它);要重來:cutover.sh run --from import(IMPORT_WIPE=1 會先清空 public)
-  4. 切換後若已有新寫入要搬回雲端:反向工具尚未實作(docs/資料搬移.md §8 沒做的)
-  5. 檔案:~/aaron-data/media 留著無妨(舊版讀 Supabase Storage,不讀這裡)
+  4. 檔案:~/aaron-data/media 留著無妨(舊版讀 Supabase Storage,不讀這裡)
 EOF
     ;;
   *) sed -n '2,36p' "$0" ;;
