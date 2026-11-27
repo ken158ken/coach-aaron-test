@@ -5,7 +5,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { newCtx, compareRowSets, canonicalSort, normalize, deepDiff, dropIgnored, setFreshSince } from "../compare.js";
+import { newCtx, compareRowSets, canonicalSort, normalize, deepDiff, dropIgnored, setFreshSince, freshLocalTimes } from "../compare.js";
 
 const RUN = Date.parse("2026-11-21T10:00:00Z");
 setFreshSince(RUN);
@@ -140,4 +140,14 @@ test("規則 7b:pairNewFiles 依內容配對 —— 內容不同或樣式不同�
   assert.equal(normalize(`1/${TS1}.webp`, a), normalize(`1/${TS2}.webp`, b), "內容 x 的兩個檔配成同一號");
   assert.equal(normalize(`1/${String(RUN + 9)}.webp`, a), normalize(`1/${String(RUN + 7)}.webp`, b), "內容 y 的兩個檔配成同一號");
   assert.notEqual(normalize(`1/${TS1}.webp`, a), normalize(`1/${String(RUN + 7)}.webp`, b));
+});
+
+test("規則 8:字串裡執行當下的 zh-TW 本地時間 → <NOW>;舊時間照樣逐字", () => {
+  const now = new Date(), fmt = (d: Date) => d.toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
+  const a = `# 文章\n\n匯出時間:${fmt(now)} 共 3 筆`, b = `# 文章\n\n匯出時間:${fmt(new Date(now.getTime() + 1000))} 共 3 筆`;
+  assert.equal(freshLocalTimes(a), freshLocalTimes(b));
+  assert.match(freshLocalTimes(a), /<NOW>/);
+  const old = "建立於 2025/1/2 上午9:03:04";
+  assert.equal(freshLocalTimes(old), old);
+  assert.notEqual(freshLocalTimes(`共 3 筆 ${fmt(now)}`), freshLocalTimes(`共 4 筆 ${fmt(now)}`));
 });

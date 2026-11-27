@@ -16,6 +16,9 @@
  *      b. 字串裡「這次執行當下」的 13 位毫秒時間戳(Date.now();後面可能黏 4–6 碼亂數,即上傳檔名的 `{ts}{rand}`)
  *         → 新產生的檔案先依內容配對成 "<FILE#n>"(media.ts pairNewFiles),其餘依出現順序 "<TS#n>"。
  *         理由:檔名 / cache-bust 參數含時間戳 + Math.random(),兩邊必然不同;只認「執行開始前 1 分鐘之後」的時間戳。
+ *   8. 字串**裡**「執行當下」的 zh-TW 本地時間(`new Date().toLocaleString("zh-TW")`,例「2026/11/27 下午5:28:12」;
+ *      匯出檔表頭「匯出時間:…」)→ "<NOW>"。只認台北時間解讀後落在「執行開始前 1 分鐘 ~ 現在 + 5 秒」的;固定資料的時間照樣逐字比。
+ *      理由:兩邊各自 new Date(),秒數可能跨秒(11-27 真資料演練實際碰到)。
  *   其餘一律嚴格:值、型別、**物件鍵順序**都要相同(Express res.json 輸出的位元組就由鍵順序決定)。
  */
 const ISO_TS = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?$/;
@@ -48,8 +51,19 @@ export function isFreshMs(digits: string): boolean {
   return Number.isFinite(t) && t >= FRESH_SINCE && t <= Math.max(Date.now(), FRESH_SINCE) + 3_600_000;
 }
 
+/** 規則 8:zh-TW toLocaleString 的時間(台北時區;apps.ts 兩邊 TZ=Asia/Taipei) */
+const ZH_LOCAL_TS = /(\d{4})\/(\d{1,2})\/(\d{1,2})[\s\u202f]?(上午|下午)(\d{1,2}):(\d{2}):(\d{2})/g;
+export function freshLocalTimes(v: string): string {
+  if (!v.includes("午")) return v;
+  return v.replace(ZH_LOCAL_TS, (m, y, mo, d, ap, h, mi, se) => {
+    let hh = Number(h) % 12; if (ap === "下午") hh += 12;
+    const t = Date.UTC(Number(y), Number(mo) - 1, Number(d), hh, Number(mi), Number(se)) - 8 * 3_600_000;
+    return t >= FRESH_SINCE && t <= Date.now() + 5_000 ? "<NOW>" : m;
+  });
+}
+
 function mediaAndTokens(v: string, ctx: NormalizeCtx, assign: boolean): string {
-  let out = v;
+  let out = freshLocalTimes(v);
   for (const p of ctx.mediaPrefixes ?? []) if (p && out.includes(p)) out = out.split(p).join("<MEDIA>/");
   return out.replace(GEN_TOKEN, (m) => {
     if (!isFreshMs(m.slice(0, 13))) return m;

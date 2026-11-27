@@ -3,7 +3,10 @@
 # realdata-contract.sh — 真資料上的**唯讀**對照(plans/66 W9 b):舊程式(supabase-js → PostgREST → oracle)
 #   vs 新程式(直連純 PG → cand),兩個庫都由同一份真資料 dump 建立。
 #
-#   bash migration/realdata-contract.sh up   [--dump <目錄>]   # 起一組拋棄式對照環境並載入真資料
+#   bash migration/realdata-contract.sh up   [--dump <目錄>] [--media <fetch.sh 輸出目錄>]   # 起一組拋棄式對照環境並載入真資料
+#        --media(第二次演練起):cand 的舊網址用 media-url-rewrite.ts 改寫成新網址(= 切換日 rewrite 步驟),
+#        真實 Storage 下載樹用 media-import.ts 搬成種子 MEDIA_ROOT → runner 兩邊的檔案樹都從真實檔案還原、逐檔比對;
+#        OLD 的真實前綴(含專案代號)只放在 0600 檔,由 CONTRACT_OLD_MEDIA_BASES_FILE 交給 runner(lib/media.ts)
 #   bash migration/realdata-contract.sh run  [runner 參數…]    # npm run contract -- --real --readonly --redact
 #   bash migration/realdata-contract.sh check-db               # check:db --prepare:每條 SQL 在真資料庫上 PREPARE
 #   bash migration/realdata-contract.sh down                   # 整組刪除(容器 + volume + 設定檔)
@@ -47,8 +50,13 @@ dev_lib() { # 在子 shell 裡載入 dev/scripts/lib.sh(讀 DEV_ENV_FILE)
   source "$REPO_DIR/dev/scripts/lib.sh"; ensure_env
 }
 
+MEDIA_SEED="$MIG_HOME/drill/contract-real-media-seed"     # 真實檔案(種子 MEDIA_ROOT)
+MEDIA_WORK="$MIG_HOME/drill/contract-real-media-work"     # runner 兩邊的工作樹(old/ new/)
+OLD_BASES="$MIG_HOME/drill/contract-real-old-bases"       # OLD 真實前綴(含專案代號,0600)
+NEW_BASE_CONTRACT="https://aaron-coach.example.test/media/"  # = backend/__contract__/lib/media.ts NEW_MEDIA_BASE
+
 do_up() {
-  local DUMP="${1:-$(latest_dump)}"; DUMP=$(readlink -f "$DUMP")
+  local DUMP="${1:-$(latest_dump)}" MEDIA_FROM="${2:-}"; DUMP=$(readlink -f "$DUMP")
   [[ -f "$DUMP/public.dump" ]] || die "找不到 dump"
   write_env
   (
@@ -105,6 +113,22 @@ SQL
     done
     rm -f "$MIG_HOME"/drill/.m-*
     step_end
+    if [[ -n "$MEDIA_FROM" ]]; then
+      step_begin "realdata:cand 網址改寫(= 切換日 rewrite)+ 真實檔案種子"
+      local tmpd; tmpd=$(mktemp -d); ref_to_file "$tmpd/ref"
+      printf 'https://%s.supabase.co/storage/v1/object/public/\n' "$(cat "$tmpd/ref")" >"$OLD_BASES"; chmod 600 "$OLD_BASES"
+      ( cd "$REPO_DIR/backend" && DATABASE_URL="postgres://postgres:${PG_SUPERUSER_PASSWORD}@127.0.0.1:${PG_PORT}/cand" \
+          node --import tsx scripts/media-url-rewrite.ts --ref "$(cat "$tmpd/ref")" --to "$NEW_BASE_CONTRACT" --apply --report "$tmpd/rw.json" ) 2>&1 | grep -v "^    " | mask
+      [[ -s "$tmpd/rw.json" ]] || die "cand 網址改寫失敗"
+      rm -rf "$tmpd"
+      [[ -d "$MEDIA_SEED" ]] && rm -rf "$MEDIA_SEED"
+      install -d -m 700 "$MEDIA_SEED" "$MEDIA_WORK"
+      ( cd "$REPO_DIR/backend" && MEDIA_ROOT="$MEDIA_SEED" node --import tsx scripts/media-import.ts import \
+          --from "$MEDIA_FROM/tree" --manifest "$MEDIA_FROM/objects.jsonl" --apply --quiet ) || die "種子 MEDIA_ROOT 搬移失敗"
+      lock_down "$MEDIA_SEED"
+      psql_db cand -c "SELECT _dev.take_snapshot()" >/dev/null   # runner 的 reset 還原到「改寫後」
+      step_end
+    fi
     psql_db cand -Atc "SELECT 'cand:   '||count(*)||' 張表, RLS 開著 '||count(*) FILTER (WHERE c.relrowsecurity)||', policy '||(SELECT count(*) FROM pg_policies) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r'"
     psql_db oracle -Atc "SELECT 'oracle: '||count(*)||' 張表, RLS 開著 '||count(*) FILTER (WHERE c.relrowsecurity)||', policy '||(SELECT count(*) FROM pg_policies) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r'"
   )
@@ -115,11 +139,18 @@ do_run() {
   local out="$MIG_HOME/reports/contract-real-$(date -u +%Y%m%dT%H%M%SZ)"
   install -d -m 700 "$out"
   export CONTRACT_OUT_DIR="$out"
+  if [[ -s "$OLD_BASES" && -d "$MEDIA_SEED" ]]; then
+    export CONTRACT_MEDIA_SEED_DIR="$MEDIA_SEED" CONTRACT_MEDIA_OUT_DIR="$MEDIA_WORK" CONTRACT_OLD_MEDIA_BASES_FILE="$OLD_BASES"
+    log "含檔案:種子 $(find "$MEDIA_SEED" -type f | wc -l) 個真實檔案;cand 已改寫成新網址"
+  fi
   step_begin "realdata:對照 runner(--real --readonly --redact)"
   local rc=0
   (cd "$REPO_DIR/backend" && umask 077 && node --import tsx __contract__/run.ts --real --readonly --redact "$@") || rc=$?
   step_end
   lock_down "$out"
+  # 真資料形狀自動沿用的 KD-03 / KD-23:逐案確認差異真的只是那一種(輸出不含資料值)
+  node "$MIG_DIR/contract-shape-check.mjs" "$out/contract-latest.json" | tee "$out/shape-check.txt" >&2 || rc=1
+  chmod 600 "$out/shape-check.txt"
   log "遮蔽版報表 $out/contract-redacted.md;完整版(含資料值)同目錄 contract-latest.*"
   return $rc
 }
@@ -137,12 +168,16 @@ do_checkdb() {
 do_down() {
   [[ -f "$DEV_ENV_FILE" ]] || { log "沒有在跑"; return 0; }
   ( dev_lib; "${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1 )
-  rm -f "$DEV_ENV_FILE"
+  rm -f "$DEV_ENV_FILE" "$OLD_BASES"
+  rm -rf "$MEDIA_SEED" "$MEDIA_WORK"
   log "已刪除 aaron-mig-real(容器 + volume)與設定檔"
 }
 
 case "$cmd" in
-  up) [[ "${1:-}" == --dump ]] && do_up "$2" || do_up ;;
+  up)
+    D="" M=""
+    while [[ $# -gt 0 ]]; do case "$1" in --dump) D="$2"; shift ;; --media) M=$(readlink -f "$2"); shift ;; *) die "未知參數:$1" ;; esac; shift; done
+    do_up "${D:-$(latest_dump)}" "$M" ;;
   run) do_run "$@" ;;
   check-db) do_checkdb ;;
   down) do_down ;;

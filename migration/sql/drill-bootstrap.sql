@@ -47,7 +47,9 @@ ALTER ROLE aaron_backup SET default_transaction_read_only = on;
 -- 要 SET LOCAL session_replication_role = replica(不觸發 updated_at trigger);PG 15+ 可把這個參數的 SET 權授給非超級使用者。
 -- 檢查的是 current_user(SET ROLE 之後 = aaron_owner)。正式 aaron-db.sh bootstrap 也要有同一行。
 GRANT SET ON PARAMETER session_replication_role TO aaron_owner;
+-- icu:ICU_LOCALE 定排序(雲端 = ICU en-US),LOCALE 仍給 libc en_US.UTF-8(= aaron-db.sh bootstrap 的寫法)
 SELECT format('CREATE DATABASE %I OWNER aaron_owner TEMPLATE template0 ENCODING %L LOCALE_PROVIDER %s LOCALE %L', :'db', 'UTF8', :'prov', :'loc')
+       || CASE WHEN :'prov' = 'icu' THEN format(' ICU_LOCALE %L', :'icu') ELSE '' END
  WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'db') \gexec
 REVOKE ALL ON DATABASE postgres FROM PUBLIC;
 SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', :'db') \gexec

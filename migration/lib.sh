@@ -49,9 +49,11 @@ step_end() {
 #   在拋棄式 postgres 容器(--network host;走 IPv6 直連)裡執行腳本。連線字串檔唯讀掛進 /run/src/url,
 #   容器內拆成「不含密碼的 URL」(PGSRC)+ PGPASSWORD(只在容器內行程環境,不在指令列、不在 docker inspect)。
 #   腳本裡用:psql "$PGSRC" …、pg_dump -d "$PGSRC" …。所有輸出經 mask。
-# 來源連線一律唯讀;唯一例外是切換日的 freeze / unfreeze(cutover.sh 設 SRC_WRITE_PURPOSE=freeze-cloud)
+# 來源連線一律唯讀;例外只有切換日的 freeze / unfreeze(cutover.sh 設 SRC_WRITE_PURPOSE=freeze-cloud)
+# 與退路的反向搬回(reverse.sh --to cloud 設 SRC_WRITE_PURPOSE=reverse-cloud,另要確認環境變數 + 輸入 REVERSE)
 _src_pgoptions() {
   if [[ "${SRC_WRITE_PURPOSE:-}" == freeze-cloud ]]; then echo '-c statement_timeout=60s -c TimeZone=UTC'
+  elif [[ "${SRC_WRITE_PURPOSE:-}" == reverse-cloud ]]; then echo '-c statement_timeout=0 -c TimeZone=UTC'   # reverse.sh --to cloud(退路)
   else echo '-c default_transaction_read_only=on -c statement_timeout=0 -c TimeZone=UTC'; fi
 }
 src_run() {

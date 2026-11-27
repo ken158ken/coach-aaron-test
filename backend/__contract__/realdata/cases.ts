@@ -15,6 +15,46 @@ import { listEndpoints, matchEndpoint } from "../lib/endpoints.js";
 /** 與參數無關、整個端點都成立的刻意差異(docs/SQL-改寫規範.md §9) */
 const ENDPOINT_LEVEL_KD = new Set(["KD-01", "KD-04", "KD-05", "KD-08"]);
 
+/** 取決於資料形狀的刻意差異:真資料觸發時(例如 0 筆訂單 → 假資料「有下一頁」的案例變成超過最後一頁;文章 created_at 大量平手),
+ *  同端點既有案例宣告過 → 真資料模式下沿用到同端點所有沒宣告 KD 的案例(applyDataShapeKd;報表照樣列在「刻意差異」) */
+const DATA_SHAPE_KD = new Set(["KD-03", "KD-23"]);
+/** routes/adminExport.ts 各模組的排序:表、ORDER BY 第一欄(主鍵 tie-breaker 之前) */
+const EXPORT_ORDER: Record<string, [string, string]> = {
+  users: ["users", "created_at"], courses: ["courses", "created_at"], articles: ["articles", "created_at"], videos: ["videos", "sort_order"],
+  lessons: ["lesson_videos", "created_at"], bookings: ["bookings", "start_at"], chat_all: ["chat_messages", "created_at"],
+  marquee: ["marquee_items", "sort_order"], podcast: ["podcast_episodes", "sort_order"], notifications: ["notifications", "created_at"],
+  site_content: ["site_content", "content_key"], whitelist: ["admin_whitelist", "created_at"], landing_pages: ["lp_projects", "created_at"],
+};
+
+/** realDataCases 算出的「排序欄有平手」的匯出模組(applyDataShapeKd 也套到既有 adminExport 案例) */
+const TIED_EXPORT = new Set<string>();
+const kd23 = (ms: string[]) => ({ id: "KD-23", reason: `(真資料形狀)${ms.join("、")} 的排序欄在真資料有平手:NEW 補主鍵 tie-breaker、OLD 依實體列序;內容相同只差平手列的順序` });
+
+export function applyDataShapeKd(all: CaseFile[]): number {
+  const eps = listEndpoints();
+  const kds = new Map<string, Map<string, string>>();
+  const keyOf = (c: ContractCase) => { const e = matchEndpoint(eps, c.method, c.path); return e ? `${e.method} ${e.path}` : null; };
+  for (const cf of all) for (const c of cf.cases) {
+    if (cf.file === "realdata") continue; // 來源只認既有案例檔(假資料上宣告過的),不從依真資料產生的案例再擴散
+    const k = keyOf(c); if (!k || !c.knownDiff || !DATA_SHAPE_KD.has(c.knownDiff.id)) continue;
+    const m = kds.get(k) ?? new Map(); m.set(c.knownDiff.id, c.knownDiff.reason); kds.set(k, m);
+  }
+  let n = 0;
+  for (const cf of all) for (const c of cf.cases) {
+    if (c.knownDiff || c.method !== "GET" || c.expectStatus) continue;
+    const ex = /^\/api\/admin\/export\/([a-z_]+)(\?|$)/.exec(c.path);
+    if (ex && (ex[1] === "full" ? TIED_EXPORT.size > 0 : TIED_EXPORT.has(ex[1]))) {
+      c.knownDiff = kd23(ex[1] === "full" ? [...TIED_EXPORT] : [ex[1]]); n++; continue;
+    }
+    if (ex) continue; // 匯出只依「該模組在真資料有沒有平手」判斷,不從同端點其他模組沿用
+    const m = keyOf(c) ? kds.get(keyOf(c)!) : undefined; if (!m) continue;
+    const ids = [...m.keys()].sort();
+    c.knownDiff = { id: ids.join("+"), reason: `(真資料形狀;沿用同端點既有案例的 ${ids.join(" / ")})${[...m.values()].join(";")}` };
+    n++;
+  }
+  return n;
+}
+
 /** GET 但會寫入 / 打外部 / 只是轉址的端點:真資料唯讀對照不跑 */
 export const READONLY_SKIP: Array<{ re: RegExp; reason: string }> = [
   { re: /^\/api\/cron\//, reason: "排程端點會刪資料 / 寫入" },
@@ -142,11 +182,17 @@ export async function realDataCases(pool: pg.Pool, existing: CaseFile[], coachUs
       add({ name: `${who} ${p}`, as: who, method: "GET", path: p });
     }
   }
+  // 匯出:模組的 ORDER BY 欄在真資料有平手 → OLD 的平手順序取決於實體列序 / 計畫,NEW 補了主鍵 tie-breaker(KD-23)
+  const tied = TIED_EXPORT; tied.clear();
+  for (const [m, [t, col]] of Object.entries(EXPORT_ORDER)) {
+    const [{ n }] = await q<{ n: number }>(pool, `SELECT count(*)::int AS n FROM (SELECT 1 FROM ${t} GROUP BY ${col} HAVING count(*) > 1) x`);
+    if (n > 0) tied.add(m);
+  }
   for (const m of ["users", "courses", "articles", "videos", "lessons", "bookings", "chat_all", "marquee", "podcast", "notifications",
     "site_content", "whitelist", "landing_pages"]) {
-    for (const f of ["md", "csv", "html", "txt"]) add({ name: `匯出 ${m}.${f}`, as: "admin", method: "GET", path: `/api/admin/export/${m}?format=${f}` });
+    for (const f of ["md", "csv", "html", "txt"]) add({ name: `匯出 ${m}.${f}`, as: "admin", method: "GET", path: `/api/admin/export/${m}?format=${f}`, ...(tied.has(m) ? { knownDiff: kd23([m]) } : {}) });
   }
-  for (const f of ["md", "csv", "html", "txt"]) add({ name: `完整匯出 .${f}`, as: "admin", method: "GET", path: `/api/admin/export/full?format=${f}` });
+  for (const f of ["md", "csv", "html", "txt"]) add({ name: `完整匯出 .${f}`, as: "admin", method: "GET", path: `/api/admin/export/full?format=${f}`, ...(tied.size ? { knownDiff: kd23([...tied]) } : {}) });
   await each(`SELECT user_id::text AS v FROM users ORDER BY user_id`, (v) => ({ name: `價格可見性 user#${v}`, as: "admin", method: "GET", path: `/api/admin/price-visibility/${v}` }));
   await each(`SELECT id::text AS v FROM lp_projects ORDER BY id`, (v) => ({ name: `銷售頁(後台) #${v}`, as: "admin", method: "GET", path: `/api/landing/projects/${v}` }));
   await each(`SELECT id::text AS v FROM lp_leads ORDER BY id`, (v) => ({ name: `名單 #${v}`, as: "admin", method: "GET", path: `/api/landing/leads/${v}` }));

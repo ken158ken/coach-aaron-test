@@ -31,8 +31,22 @@ export const OLD_MEDIA_BASE = `${OLD_SUPABASE_URL}/storage/v1/object/public/`;
 export const NEW_MEDIA_BASE = "https://aaron-coach.example.test/media/";
 export const MEDIA_TOKEN = "@@MEDIA@@";
 
-export const MEDIA_SEED_DIR = path.join(DEV_DIR, "fixtures", "media");
-export const MEDIA_OUT_DIR = path.join(DEV_DIR, "out", "media");
+/**
+ * 真資料對照(migration/realdata-contract.sh,第二次演練起含檔案):三個環境變數把種子 / 工作目錄 / OLD 前綴換成真資料的
+ *   CONTRACT_MEDIA_SEED_DIR       種子 = 真實 Storage 下載後 media-import 搬好的 MEDIA_ROOT({public,private}/<bucket>/…)
+ *   CONTRACT_MEDIA_OUT_DIR        兩邊的工作目錄(真實檔案只放 ~/aaron-coach-migration 底下,不進 repo 的 dev/out)
+ *   CONTRACT_OLD_MEDIA_BASES_FILE 一行一個 OLD 額外的自家前綴(= 真實專案的 https://<ref>.supabase.co/storage/v1/object/public/;
+ *                                 從檔案讀、不經指令列,報表與終端不會出現)
+ */
+export const MEDIA_SEED_DIR = process.env.CONTRACT_MEDIA_SEED_DIR || path.join(DEV_DIR, "fixtures", "media");
+export const MEDIA_OUT_DIR = process.env.CONTRACT_MEDIA_OUT_DIR || path.join(DEV_DIR, "out", "media");
+/** OLD 這一邊所有算「自家檔案」的前綴(compare.ts 規則 7a):假資料的 contractref + 真資料的真實前綴 */
+export const OLD_MEDIA_BASES: string[] = [
+  OLD_MEDIA_BASE,
+  ...(process.env.CONTRACT_OLD_MEDIA_BASES_FILE
+    ? fs.readFileSync(process.env.CONTRACT_OLD_MEDIA_BASES_FILE, "utf8").split("\n").map((l) => l.trim()).filter((l) => /^https:\/\/[a-z0-9.-]+\/storage\/v1\/object\/public\/$/.test(l))
+    : []),
+];
 export const MEDIA_ROOTS = { old: path.join(MEDIA_OUT_DIR, "old"), new: path.join(MEDIA_OUT_DIR, "new") } as const;
 
 /** 種子檔的時間:預設很舊(超過所有 TTL);檔名以 `recent` 開頭的 = 還原當下(剛上傳、還沒過 24 小時) */

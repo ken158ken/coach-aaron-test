@@ -107,7 +107,7 @@ s_preflight() {
       local n; n=$(docker exec aaron-db psql -X -At -h /var/run/postgresql -U postgres -d aaron \
         -c "SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','v','S')" 2>/dev/null || echo "?")
       [[ "$n" == 0 ]] || PREREQ_MSG+=("正式 aaron 庫 public 不是空的($n 個物件)→ import 會停;確定要重來才用 --from import 並設 IMPORT_WIPE=1")
-      local loc; loc=$(docker exec aaron-db psql -X -At -h /var/run/postgresql -U postgres -c "SELECT datlocprovider || ' ' || coalesce(datlocale, datcollate) FROM pg_database WHERE datname='aaron'" 2>/dev/null || true)
+      local loc; loc=$(docker exec aaron-db psql -X -At -h /var/run/postgresql -U postgres -c "SELECT datlocprovider::text || ' ' || coalesce(datlocale, datcollate) FROM pg_database WHERE datname='aaron'" 2>/dev/null || true)
       [[ "$loc" == "i en-US" ]] || PREREQ_MSG+=("collation:aaron 庫是「$loc」,雲端是 ICU en-US(docs/資料搬移.md §6 風險 R1;空庫時可 recreate-db)")
       docker exec aaron-db psql -X -At -h /var/run/postgresql -U postgres -d aaron -c "SELECT has_parameter_privilege('aaron_owner','session_replication_role','SET')" 2>/dev/null | grep -qx t \
         || PREREQ_MSG+=("aaron_owner 沒有 SET session_replication_role 權(rewrite 步驟會失敗;aaron-db.sh bootstrap 要加 GRANT SET ON PARAMETER)")

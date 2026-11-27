@@ -490,6 +490,15 @@ W6(檔案儲存)補的規則(`lib/media.ts`、`lib/fakeStorage.ts`、`lib/compar
 - **檔名時間戳**:字串裡「這次執行當下」的 13 位毫秒時間戳(+ 黏著的 4–6 碼亂數)→ 新產生的檔先依內容配對 `<FILE#n>`,其餘依出現順序 `<TS#n>`。
 - 自我測試:`npm run contract -- --case W6 --tamper-media touch|flip`(對 NEW 檔案樹多放一個檔 / 改一個位元組 → 動到檔案的案例必須 ✗);`npm run test:contract-lib` 的規則 7 三項。
 
+11-27 第二次真資料演練補的規則(`lib/compare.ts` 規則 8、`realdata/cases.ts`、`migration/contract-shape-check.mjs`):
+- **字串裡執行當下的 zh-TW 本地時間 → `<NOW>`**(`new Date().toLocaleString("zh-TW")`,例 `2026/11/27 下午5:28:12`;匯出檔表頭「匯出時間」)。
+  兩邊各自 `new Date()`,跨秒時會不同(真資料演練實際碰到)。只認台北時間落在「執行開始前 1 分鐘 ~ 現在 + 5 秒」的;固定資料裡的時間照樣逐字比。
+- **真資料形狀觸發的刻意差異自動沿用**(只在 `--real`):同端點既有案例宣告過 KD-03(超過最後一頁)/ KD-23(平手順序)→ 沿用到同端點沒宣告 KD 的案例;
+  匯出另依「該模組 ORDER BY 欄在真資料有沒有平手」判斷。沿用後由 `migration/contract-shape-check.mjs` **逐案再驗證差異真的只是那一種**
+  (KD-23:字串匯出行 / `<tr>` 列的多重集合相同、JSON 清單差異不碰排序欄;KD-03:OLD 500 + error、NEW 200 + 空清單),不符 → `realdata-contract.sh run` 失敗。
+- **真資料含檔案**:`realdata-contract.sh up --media <下載樹>` → cand 以 `media-url-rewrite.ts` 改寫、兩邊檔案樹從真實檔案還原(`CONTRACT_MEDIA_SEED_DIR` /
+  `CONTRACT_MEDIA_OUT_DIR` / `CONTRACT_OLD_MEDIA_BASES_FILE`,真實檔案只在 `~/aaron-coach-migration`),OLD 的真實前綴也算自家網址(規則 7a)。
+
 ### 8.4 OLD / NEW 是什麼
 
 - OLD = 改寫前的原始碼(`dev/.baseline`,`git merge-base HEAD origin/main` 的 worktree)→ supabase-js → 假閘道 → PostgREST 14 → `oracle` 庫(保留 RLS / policy,與雲端相同)。
@@ -526,7 +535,7 @@ W6(檔案儲存)補的規則(`lib/media.ts`、`lib/fakeStorage.ts`、`lib/compar
 | KD-20 | 各路由 catch 的狀態碼(P-22;`utils/httpStatus.ts` `dbErrorStatus`) | 一律 500:id / uuid / 時間格式錯、要更新的列不存在、唯一值重複、空 PATCH、NOT NULL / CHECK / 外鍵、LIMIT 負數 | 22P02 / 22007 / 22008 / 22003 / 2201W / 2201X / 23502 / 23514 / 23503 / 21000 / 空 PATCH → **400**;`db.one()` 0 列 → **404**;23505 → **409**;其餘(連線、逾時、程式錯誤、外部 API)照舊 500。回應本體 `{ error: 原訊息 }` 不變。套用:admin / articles / auth / bookings / chat / coach / contact / content / courses / feedback / landing / lessons / marquee / notes / notifications / podcast / slides / user / videos / whispers(不含 cron、匯出、搜尋、追蹤、上傳、OAuth)。加成員同一人兩次 → 去重(200) | ✅(約 76 案例) |
 | KD-21 | `testimonial_config` 兩條互斥 CHECK(P-12) | `card_layout_check`(含 quote-grid)與舊 `layout_check`(不含)並存 → 設成 quote-grid 永遠 23514 → 500 | `database/migrations-pg/0001_testimonial_config_drop_legacy_layout_check.sql` 刪舊的那條(放寬,向後相容);對照環境 cand 套用、oracle 不套用 | ✅(1 案例) |
 | KD-22 | `routes/courses.ts` 新增課程評論(P-18) | `course_reviews.user_course_id` NOT NULL 無預設、INSERT 沒給 → **新增評論永遠 500**(更新既有評論正常) | 帶入該使用者對該課程**有效**的購買紀錄(`user_courses`:`is_active`、未過期,同 `/api/user/courses/:id/access` 的判定;多筆取最新);沒有 → **403「購買此課程後才能評論」**(依據:前端只對已購買者顯示評論表單,否則顯示「購買後才能評論」) | ✅(2 案例) |
-| KD-23 | 分頁 / LIMIT 查詢補主鍵 tie-breaker(P-20) | `ORDER BY 時間` 平手時順序未定義 → 分頁可能重複 / 漏 | articles 公開列表(2 條)與後台列表、admin 訂單 / 會員、landing 專案 / 名單、feedback 串、videos 公開列表、notifications 列表、chat 訊息分頁 都補主鍵(方向同主排序);對照案例:公開列表仍把 OLD 的平手群組標無序;後台文章列表 3 案例(假資料 created_at 全相同、OLD 依實體列序)標 knownDiff;NEW 的固定順序由 `routes/__tests__/fixes.test.ts` 鎖住 | ✅(3 案例 + fixes.test) |
+| KD-23 | 分頁 / LIMIT 查詢補主鍵 tie-breaker(P-20;11-27 延伸到 `adminExport.ts` 13 個匯出模組的 ORDER BY) | `ORDER BY 時間` 平手時順序未定義 → 分頁可能重複 / 漏 | articles 公開列表(2 條)與後台列表、admin 訂單 / 會員、landing 專案 / 名單、feedback 串、videos 公開列表、notifications 列表、chat 訊息分頁 都補主鍵(方向同主排序);對照案例:公開列表仍把 OLD 的平手群組標無序;後台文章列表 3 案例(假資料 created_at 全相同、OLD 依實體列序)標 knownDiff;NEW 的固定順序由 `routes/__tests__/fixes.test.ts` 鎖住 | ✅(3 案例 + fixes.test) |
 
 **沒有登記 KD、但屬於「錯誤路徑變得更嚴格」的改善**(§4.2 ②,正常資料下對照看不出差別,不另編號):原本不看 error、但拿到 null 會出錯或只是偷懶的讀取改成 throw → 500(例如 chat 對話列表的最後訊息查詢);auth.ts 的 `.single()` + `if (error || !data)` 改用 `badInputAsNull`(資料庫連線錯誤 → 500,不再當成「查無此人」,§12.2)。
 **刻意照舊、沒有修的既有 bug** → `docs/既有問題清單.md`(那裡也列了上面 KD 的修法與風險)。

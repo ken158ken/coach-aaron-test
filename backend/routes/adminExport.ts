@@ -78,7 +78,7 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
       const data = await db.many<R>(
         `SELECT user_id, username, display_name, email, phone_number, is_active, email_verified, created_at
            FROM users
-          ORDER BY created_at DESC`,
+          ORDER BY created_at DESC, user_id DESC`,
       );
       return data.map((r) => ({
         用戶ID: r.user_id,
@@ -97,7 +97,7 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
       const data = await db.many<R>(
         `SELECT course_id, course_title, course_category, course_level, price, status, created_at
            FROM courses
-          ORDER BY created_at DESC`,
+          ORDER BY created_at DESC, course_id DESC`,
       );
       return data.map((r) => ({
         課程ID: r.course_id,
@@ -115,7 +115,7 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
       const data = await db.many<R>(
         `SELECT article_id, article_title, article_slug, article_category, status, view_count, created_at
            FROM articles
-          ORDER BY created_at DESC`,
+          ORDER BY created_at DESC, article_id DESC`,
       );
       return data.map((r) => ({
         文章ID: r.article_id,
@@ -133,7 +133,7 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
       const data = await db.many<R>(
         `SELECT video_id, title, url, type, description, is_visible, sort_order, thumbnail_url
            FROM videos
-          ORDER BY sort_order ASC`,
+          ORDER BY sort_order ASC, video_id ASC`,
       );
       return data.map((r) => ({
         影片ID: r.video_id,
@@ -152,7 +152,7 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
       const data = await db.many<R>(
         `SELECT id, title, loom_id, duration_seconds, keywords, is_published, created_at
            FROM lesson_videos
-          ORDER BY created_at DESC`,
+          ORDER BY created_at DESC, id DESC`,
       );
       return data.map((r) => ({
         ID: r.id,
@@ -173,7 +173,7 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
                    SELECT users.display_name, users.email FROM users WHERE users.user_id = b.user_id
                  ) u) AS "user"
            FROM bookings b
-          ORDER BY b.start_at DESC`,
+          ORDER BY b.start_at DESC, b.id DESC`,
       );
       return data.map((r) => {
         const u = r.user as { display_name?: string; email?: string } | null;
@@ -196,7 +196,7 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
       const data = await db.many<R>(
         `SELECT id, conversation_id, sender_id, content, message_type, created_at
            FROM chat_messages
-          ORDER BY created_at DESC
+          ORDER BY created_at DESC, id DESC
           LIMIT 5000`,
       );
       return data.map((r) => ({
@@ -214,7 +214,7 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
       const data = await db.many<R>(
         `SELECT id, type, icon, label, sub, sort_order, is_active
            FROM marquee_items
-          ORDER BY sort_order ASC`,
+          ORDER BY sort_order ASC, id ASC`,
       );
       return data.map((r) => ({
         ID: r.id,
@@ -232,7 +232,7 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
       const data = await db.many<R>(
         `SELECT id, title, description, duration, episode_date, category, sort_order, is_active
            FROM podcast_episodes
-          ORDER BY sort_order ASC`,
+          ORDER BY sort_order ASC, id ASC`,
       );
       return data.map((r) => ({
         ID: r.id,
@@ -252,7 +252,7 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
       const data = await db.many<R>(
         `SELECT id, user_id, type, title, body, is_read, created_at
            FROM notifications
-          ORDER BY created_at DESC
+          ORDER BY created_at DESC, id DESC
           LIMIT 3000`,
       );
       return data.map((r) => ({
@@ -287,7 +287,7 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
       const data = await db.many<R>(
         `SELECT whitelist_id, email, display_name, is_active, created_at
            FROM admin_whitelist
-          ORDER BY created_at ASC`,
+          ORDER BY created_at ASC, whitelist_id ASC`,
       );
       return data.map((r) => ({
         ID: r.whitelist_id,
@@ -303,7 +303,7 @@ async function fetchModule(key: string): Promise<ExportRow[]> {
       const data = await db.many<R>(
         `SELECT id, project_code, project_name, customer_name, status, custom_slug, created_at
            FROM lp_projects
-          ORDER BY created_at DESC`,
+          ORDER BY created_at DESC, id DESC`,
       );
       return data.map((r) => ({
         專案ID: r.id,

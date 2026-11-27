@@ -30,6 +30,8 @@ export default defineCases("admin", [
   { name: "訂單列表 第 3 頁 每頁 7", as: "admin", method: "GET", path: "/api/admin/orders?page=3&limit=7", unordered: [ITEMS_UNORDERED] },
   { name: "訂單列表 status=paid", as: "admin", method: "GET", path: "/api/admin/orders?status=paid&limit=50", unordered: [ITEMS_UNORDERED] },
   { name: "訂單列表 status 無此值", as: "admin", method: "GET", path: "/api/admin/orders?status=nope" },
+  { name: "訂單列表 超過最後一頁(真資料 0 筆訂單時第 3 頁即觸發)", as: "admin", method: "GET", path: "/api/admin/orders?page=99&limit=7",
+    knownDiff: { id: "KD-03", reason: "PostgREST count=exact + offset 超過總數 → 416 → 舊程式 500;新程式回空清單 200" } },
   { name: "更新訂單 paid(寫入 paid_at)", as: "admin", method: "PUT", path: "/api/admin/orders/2", body: { status: "paid", notes: null }, write: true },
   { name: "更新訂單 只改 notes", as: "admin", method: "PUT", path: "/api/admin/orders/3", body: { notes: "改備註" }, write: true },
   { name: "更新訂單 空本體 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "PUT", path: "/api/admin/orders/3", body: {}, write: true, expectStatus: 500 },

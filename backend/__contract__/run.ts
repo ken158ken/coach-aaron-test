@@ -30,7 +30,7 @@ import { sides } from "./lib/dbstate.js";
 import { newCtx, normalize, sortUnordered, dropIgnored, deepDiff, setFreshSince, compareRowSets, canonicalSort, type Diff } from "./lib/compare.js";
 import { tokenFor, setIdentityOverride, type CaseFile, type ContractCase } from "./lib/define.js";
 import { listEndpoints, matchEndpoint } from "./lib/endpoints.js";
-import { MEDIA_ROOTS, OLD_MEDIA_BASE, NEW_MEDIA_BASE, resetMediaRoot, snapshotMedia, mediaFingerprint, pairNewFiles, compareMedia, substituteMedia, seedSet } from "./lib/media.js";
+import { MEDIA_ROOTS, OLD_MEDIA_BASES, NEW_MEDIA_BASE, resetMediaRoot, snapshotMedia, mediaFingerprint, pairNewFiles, compareMedia, substituteMedia, seedSet } from "./lib/media.js";
 
 const argv = process.argv.slice(2);
 const arg = (k: string) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : undefined; };
@@ -170,6 +170,8 @@ async function main() {
       if (map.admin?.email) process.env.CONTRACT_DEVELOPER_EMAIL = map.admin.email;
       realSummary = summary;
       all.push(await rd.realDataCases(pool, all, map.coach?.userId ?? null, map.member?.userId ?? null));
+      const nShape = rd.applyDataShapeKd(all);
+      console.log(`真資料形狀的刻意差異(KD-03 / KD-23)沿用到 ${nShape} 個案例`);
     } finally { await pool.end(); }
     console.log(`真資料身分:${Object.entries(realSummary).map(([k, v]) => `${k}=${v}`).join("、")}`);
   }
@@ -227,7 +229,7 @@ async function main() {
     const startDiff: string[] = [];
     for (const t of changed(fpO, fpC)) {
       const [dO, dN] = await Promise.all([db.oracle.dump(t), db.cand.dump(t)]);
-      const d = compareRowSets(dO, dN, newCtx(Date.now(), new Set(), [OLD_MEDIA_BASE]), newCtx(Date.now(), new Set(), [NEW_MEDIA_BASE]), t);
+      const d = compareRowSets(dO, dN, newCtx(Date.now(), new Set(), OLD_MEDIA_BASES), newCtx(Date.now(), new Set(), [NEW_MEDIA_BASE]), t);
       if (d.length) startDiff.push(`${t}: ${JSON.stringify(d[0]).slice(0, 200)}`);
     }
     if (startDiff.length) throw new Error(`oracle 與 cand 起始資料不同(${startDiff.join("; ")})——重跑 dev/scripts/up.sh`);
@@ -271,7 +273,7 @@ async function main() {
       // 查詢回傳順序取決於實體列序 → 只在一邊發生時,後面的讀取案例會隨機不同(整合時的 articles 分頁平手、users 列表)。
       if (c.write || chO.length || chN.length) dirty = true;
 
-      const ctxO = newCtx(runStart, knownUuids, [OLD_MEDIA_BASE]), ctxN = newCtx(runStart, knownUuids, [NEW_MEDIA_BASE]);
+      const ctxO = newCtx(runStart, knownUuids, OLD_MEDIA_BASES), ctxN = newCtx(runStart, knownUuids, [NEW_MEDIA_BASE]);
       pairNewFiles(seeds, msO.files, msN.files, ctxO, ctxN); // 新檔名裡的時間戳先依內容配對編號(compare.ts 規則 7b)
       const unordered = (c.unordered ?? []).map((u) => u.path), ignore = (c.ignore ?? []).map((u) => u.path);
       const prep = (r: Resp, ctx: ReturnType<typeof newCtx>) => dropIgnored(sortUnordered(normalize(r.body, ctx), unordered), ignore);

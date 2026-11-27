@@ -22,6 +22,7 @@ CNAME=aaron-mig-target NET=aaron-mig-net
 SEC="$MIG_HOME/drill/secrets"
 DB_LOCALE="${AARON_DB_LOCALE:-$(grep -s '^AARON_DB_LOCALE=' "$HOME/aaron-coach/db/config.env" | cut -d= -f2- || echo en_US.UTF-8)}"
 DB_PROV="${AARON_DB_LOCALE_PROVIDER:-$(grep -s '^AARON_DB_LOCALE_PROVIDER=' "$HOME/aaron-coach/db/config.env" | cut -d= -f2- || echo libc)}"
+DB_ICU="${AARON_DB_ICU_LOCALE:-$(grep -s '^AARON_DB_ICU_LOCALE=' "$HOME/aaron-coach/db/config.env" | cut -d= -f2- || echo en-US)}"
 cmd="${1:-help}"; shift || true
 DUMP=""; DO_EXPORT=0
 while [[ $# -gt 0 ]]; do
@@ -59,9 +60,9 @@ do_up() {
   fi
   step_begin "drill:角色模型 + 空的 aaron 庫(drill-bootstrap cluster)"
   docker exec -i "$CNAME" psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres \
-    -v phase=cluster -v db=aaron -v loc="$DB_LOCALE" -v prov="$DB_PROV" <"$MIG_DIR/sql/drill-bootstrap.sql"
+    -v phase=cluster -v db=aaron -v loc="$DB_LOCALE" -v prov="$DB_PROV" -v icu="$DB_ICU" <"$MIG_DIR/sql/drill-bootstrap.sql"
   step_end
-  log "演練庫:aaron(locale provider $DB_PROV / $DB_LOCALE,與正式 config.env 相同)"
+  log "演練庫:aaron(locale provider $DB_PROV / $DB_LOCALE${DB_ICU:+ / ICU $DB_ICU},與正式 config.env 相同)"
 }
 
 do_grants() {
