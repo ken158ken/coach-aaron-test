@@ -47,6 +47,7 @@ import {
   pingIndexNowBounded,
   sitemapUrl,
 } from "../utils/indexNow.js";
+import { dbErrorStatus, EmptyPatchError } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -137,7 +138,42 @@ router.get(
       res.json(data);
     } catch (err) {
       console.error("Get courses error:", err);
-      res.status(500).json({ error: "取得課程失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得課程失敗" });
+    }
+  },
+);
+
+/**
+ * 檢查課程 slug 是否已存在
+ * @route GET /api/courses/check-slug?slug=xxx&excludeId=xxx
+ *
+ * 刻意差異 KD-15(P-11):必須定義在 `GET /:id` 之前,否則被當成課程 id「check-slug」→ 永遠 404。
+ */
+router.get(
+  "/check-slug",
+  authenticateToken,
+  requireAdmin,
+  async (req: Request, res: Response): Promise<void> => {
+    try {
+      const { slug, excludeId } = req.query;
+      if (!slug || typeof slug !== "string") {
+        res.status(400).json({ error: "請提供 slug 參數" });
+        return;
+      }
+
+      // 編輯時排除自己
+      const exclude = excludeId && typeof excludeId === "string" ? excludeId : null;
+      const count = await db.count(
+        `SELECT count(*) FROM courses
+          WHERE course_slug = $1 AND deleted_at IS NULL
+            AND ($2::int IS NULL OR course_id <> $2)`,
+        [slug, exclude],
+      );
+
+      res.json({ exists: (count ?? 0) > 0 });
+    } catch (err) {
+      console.error("Check course slug error:", err);
+      res.status(dbErrorStatus(err)).json({ error: "檢查 slug 失敗" });
     }
   },
 );
@@ -185,7 +221,7 @@ router.get(
       res.json(data);
     } catch (err) {
       console.error("Get course error:", err);
-      res.status(500).json({ error: "取得課程失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得課程失敗" });
     }
   },
 );
@@ -227,7 +263,7 @@ router.get(
       res.json(sanitizedData);
     } catch (err) {
       logger.error("Get reviews error:", err);
-      res.status(500).json({ error: "取得評論失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得評論失敗" });
     }
   },
 );
@@ -352,18 +388,32 @@ router.post(
         res.json(data);
       } else {
         // 新增評論
-        // 註:雲端 course_reviews.user_course_id 是 NOT NULL 且無預設值,這裡(與舊程式相同)沒給
-        // → 23502 → 500。既有 bug,修法(要從 user_courses 找哪一筆)不明確 → 保留原行為、已回報。
+        // 刻意差異 KD-22(P-18):雲端 course_reviews.user_course_id 是 NOT NULL 且無預設,舊程式沒給 → 23502 → 新增評論永遠 500。
+        // 依原意(前端只對「已購買此課程」的人顯示評論表單:CourseDetail.tsx hasPurchasedCourse → 否則顯示「購買後才能評論」)
+        // 帶入該使用者對該課程**有效**的購買紀錄(is_active、未過期;判定同 GET /api/user/courses/:id/access);
+        // 沒有有效購買紀錄 → 403(最保守:不讓沒買的人評論)。更新既有評論的路徑不變。
+        const purchase = await db.maybeOne<{ user_course_id: number }>(
+          `SELECT user_course_id FROM user_courses
+            WHERE user_id = $1 AND course_id = $2 AND is_active = true
+              AND (access_expires_at IS NULL OR access_expires_at > (now() AT TIME ZONE 'UTC'))
+            ORDER BY access_granted_at DESC NULLS LAST, user_course_id DESC
+            LIMIT 1`,
+          [userId, courseId],
+        );
+        if (!purchase) {
+          res.status(403).json({ error: "購買此課程後才能評論" });
+          return;
+        }
         const data = await db.one(
           `WITH r AS (
-             INSERT INTO course_reviews (course_id, user_id, rating, comment, is_visible)
-             VALUES ($1, $2, $3, $4, true)
+             INSERT INTO course_reviews (course_id, user_id, user_course_id, rating, comment, is_visible)
+             VALUES ($1, $2, $3, $4, $5, true)
              RETURNING *
            )
            SELECT r.*,
                   ${REVIEW_USERS_EMBED}
              FROM r`,
-          [courseId, userId, validatedRating, sanitizedComment],
+          [courseId, userId, purchase.user_course_id, validatedRating, sanitizedComment],
         );
 
         // 更新課程評分統計
@@ -379,7 +429,7 @@ router.post(
       }
     } catch (err) {
       logger.error("Add review error:", err);
-      res.status(500).json({ error: "新增評論失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "新增評論失敗" });
     }
   },
 );
@@ -429,7 +479,7 @@ router.get(
       res.json(data);
     } catch (err) {
       console.error("Get all courses error:", err);
-      res.status(500).json({ error: "取得課程失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得課程失敗" });
     }
   },
 );
@@ -578,7 +628,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error("Create course error:", err);
-      res.status(500).json({ error: "新增課程失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "新增課程失敗" });
     }
   },
 );
@@ -698,7 +748,7 @@ router.put(
       let data: Record<string, any>;
       try {
         const set = patchSet(aeoParams(updateData as Record<string, unknown>), COURSE_PATCH_COLS, 2);
-        if (!set) throw new Error("更新課程:沒有任何欄位");
+        if (!set) throw new EmptyPatchError("更新課程:沒有任何欄位");
         data = await db.one(`UPDATE courses SET ${set.sql} WHERE course_id = $1 RETURNING *`, [id, ...set.values]);
       } catch (error) {
         // 041 還沒貼就送了 AEO 欄位 → 明確 503（貼完 SQL 再存一次即可）
@@ -723,43 +773,11 @@ router.put(
       res.json(data);
     } catch (err) {
       console.error("Update course error:", err);
-      res.status(500).json({ error: "更新課程失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新課程失敗" });
     }
   },
 );
 
-/**
- * 檢查課程 slug 是否已存在
- * @route GET /api/courses/check-slug?slug=xxx&excludeId=xxx
- */
-router.get(
-  "/check-slug",
-  authenticateToken,
-  requireAdmin,
-  async (req: Request, res: Response): Promise<void> => {
-    try {
-      const { slug, excludeId } = req.query;
-      if (!slug || typeof slug !== "string") {
-        res.status(400).json({ error: "請提供 slug 參數" });
-        return;
-      }
-
-      // 編輯時排除自己
-      const exclude = excludeId && typeof excludeId === "string" ? excludeId : null;
-      const count = await db.count(
-        `SELECT count(*) FROM courses
-          WHERE course_slug = $1 AND deleted_at IS NULL
-            AND ($2::int IS NULL OR course_id <> $2)`,
-        [slug, exclude],
-      );
-
-      res.json({ exists: (count ?? 0) > 0 });
-    } catch (err) {
-      console.error("Check course slug error:", err);
-      res.status(500).json({ error: "檢查 slug 失敗" });
-    }
-  },
-);
 
 /**
  * 刪除課程（軟刪除）
@@ -788,7 +806,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       console.error("Delete course error:", err);
-      res.status(500).json({ error: "刪除課程失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除課程失敗" });
     }
   },
 );
@@ -822,7 +840,7 @@ router.post(
         return;
       }
       logger.error("上傳課程圖片失敗", err as Error);
-      res.status(500).json({ error: "上傳圖片失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "上傳圖片失敗" });
     }
   },
 );
@@ -874,7 +892,7 @@ router.post(
       }
     } catch (err) {
       logger.error("檢查圖片 URL 失敗", err as Error);
-      res.status(500).json({ ok: false, error: "伺服器錯誤" });
+      res.status(dbErrorStatus(err)).json({ ok: false, error: "伺服器錯誤" });
     }
   },
 );

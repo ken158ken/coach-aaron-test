@@ -32,7 +32,7 @@ export default defineCases("videos", [
     ] } },
   { name: "批量新增 都沒有 description", as: "coach", method: "POST", path: "/api/videos/batch", write: true,
     body: { videos: [{ title: "只有一筆", url: "https://instagram.example.test/p/9" }] } },
-  { name: "批量新增 某筆缺 title → 500(NOT NULL)", as: "admin", method: "POST", path: "/api/videos/batch", write: true, expectStatus: 500,
+  { name: "批量新增 某筆缺 title → 500(NOT NULL)", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "POST", path: "/api/videos/batch", write: true, expectStatus: 500,
     body: { videos: [{ title: "有", url: "u1" }, { url: "u2" }] } },
   { name: "批量新增 空陣列 → 400", as: "admin", method: "POST", path: "/api/videos/batch", body: { videos: [] }, write: true, expectStatus: 400 },
   { name: "批量新增 不是陣列 → 400", as: "admin", method: "POST", path: "/api/videos/batch", body: { videos: "x" }, write: true, expectStatus: 400 },
@@ -42,7 +42,7 @@ export default defineCases("videos", [
     body: { title: "單筆", url: "https://youtube.example.test/s", type: "youtube", sortOrder: 7, description: "描述", thumbnail: EXT } },
   { name: "新增影片 最少欄位(預設值)", as: "admin", method: "POST", path: "/api/videos", write: true, body: { title: "最少", url: "https://instagram.example.test/m" } },
   { name: "新增影片 description null", as: "admin", method: "POST", path: "/api/videos", write: true, body: { title: "n", url: "u", description: null } },
-  { name: "新增影片 缺 url → 500", as: "admin", method: "POST", path: "/api/videos", write: true, body: { title: "x" }, expectStatus: 500 },
+  { name: "新增影片 缺 url → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "POST", path: "/api/videos", write: true, body: { title: "x" }, expectStatus: 500 },
   { name: "新增影片 會員 → 403", as: "member", method: "POST", path: "/api/videos", write: true, body: { title: "x", url: "u" }, expectStatus: 403 },
 
   // ---- 上傳縮圖(只測錯誤分支)----
@@ -61,14 +61,14 @@ export default defineCases("videos", [
     body: { title: "改名", url: "https://u.example.test", type: "youtube", sortOrder: 0, isVisible: false, description: "d", thumbnail: EXT } },
   { name: "更新影片 清空縮圖(Storage remove)", as: "admin", method: "PUT", path: "/api/videos/3", body: { thumbnail: "" }, write: true },
   { name: "更新影片 description 設 null", as: "admin", method: "PUT", path: "/api/videos/1", body: { description: null }, write: true },
-  { name: "更新影片 空本體 → 500", as: "admin", method: "PUT", path: "/api/videos/1", body: {}, write: true, expectStatus: 500 },
-  { name: "更新影片 不存在 → 500", as: "admin", method: "PUT", path: "/api/videos/99999", body: { title: "x" }, write: true, expectStatus: 500 },
-  { name: "更新影片 id 格式錯 → 500", as: "admin", method: "PUT", path: "/api/videos/abc", body: { title: "x" }, write: true, expectStatus: 500 },
+  { name: "更新影片 空本體 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "PUT", path: "/api/videos/1", body: {}, write: true, expectStatus: 500 },
+  { name: "更新影片 不存在 → 500", knownDiff: { id: "KD-20", reason: "P-22:要更新 / 刪除的列不存在 → 404(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "PUT", path: "/api/videos/99999", body: { title: "x" }, write: true, expectStatus: 500 },
+  { name: "更新影片 id 格式錯 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "PUT", path: "/api/videos/abc", body: { title: "x" }, write: true, expectStatus: 500 },
 
   // ---- 刪除 ----
   { name: "刪除影片(連縮圖)", as: "admin", method: "DELETE", path: "/api/videos/6", write: true },
   { name: "刪除影片 不存在(0 列仍成功)", as: "admin", method: "DELETE", path: "/api/videos/99999", write: true },
-  { name: "刪除影片 id 格式錯 → 500", as: "admin", method: "DELETE", path: "/api/videos/abc", write: true, expectStatus: 500 },
+  { name: "刪除影片 id 格式錯 → 500", knownDiff: { id: "KD-20", reason: "P-22:壞輸入 → 400(舊:一律 500;utils/httpStatus.ts dbErrorStatus)" }, as: "admin", method: "DELETE", path: "/api/videos/abc", write: true, expectStatus: 500 },
 
   // ── W6:縮圖上傳(temp_{ts}_{rand}.webp)與 temp → {video_id}.webp(move;目的已存在先刪)──
   { name: "W6 上傳縮圖 成功", as: "admin", method: "POST", path: "/api/videos/upload-thumbnail", write: true, body: { image: dataUrl(PNG_A) } },

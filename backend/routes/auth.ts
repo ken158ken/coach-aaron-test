@@ -13,6 +13,7 @@ import { logger } from "../utils/logger.js";
 import { validateEmail } from "../middleware/sanitize.js";
 import { getOAuthStatus } from "../config/oauth.js";
 import { verifyExchangeToken } from "../utils/oauth.js";
+import { dbErrorStatus, EmptyPatchError } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -129,7 +130,7 @@ router.post(
       logger.warn("OAuth exchange 失敗", {
         error: (err as Error).message,
       });
-      res.status(500).json({ error: "交換 code 時發生錯誤" });
+      res.status(dbErrorStatus(err)).json({ error: "交換 code 時發生錯誤" });
     }
   },
 );
@@ -168,14 +169,14 @@ router.get(
         );
       } catch (error) {
         logger.error("查詢社交帳號失敗", error as Error);
-        res.status(500).json({ error: "查詢失敗" });
+        res.status(dbErrorStatus(error)).json({ error: "查詢失敗" });
         return;
       }
 
       res.json({ socialAccounts: data });
     } catch (err) {
       logger.error("取得社交帳號例外", err as Error);
-      res.status(500).json({ error: "伺服器錯誤" });
+      res.status(dbErrorStatus(err)).json({ error: "伺服器錯誤" });
     }
   },
 );
@@ -225,7 +226,7 @@ router.delete(
         await db.query(`DELETE FROM user_social_accounts WHERE user_id = $1 AND provider = $2`, [userId ?? null, provider]);
       } catch (error) {
         logger.error("解除社交帳號綁定失敗", error as Error);
-        res.status(500).json({ error: "解除綁定失敗" });
+        res.status(dbErrorStatus(error)).json({ error: "解除綁定失敗" });
         return;
       }
 
@@ -233,7 +234,7 @@ router.delete(
       res.json({ success: true, message: `${provider} 帳號已解除綁定` });
     } catch (err) {
       logger.error("解除綁定例外", err as Error);
-      res.status(500).json({ error: "伺服器錯誤" });
+      res.status(dbErrorStatus(err)).json({ error: "伺服器錯誤" });
     }
   },
 );
@@ -290,7 +291,7 @@ router.post(
         );
       } catch (error) {
         logger.error("註冊失敗", error as Error, { email });
-        res.status(500).json({ error: "註冊失敗" });
+        res.status(dbErrorStatus(error)).json({ error: "註冊失敗" });
         return;
       }
 
@@ -363,7 +364,7 @@ router.post(
       });
     } catch (err) {
       logger.error("註冊伺服器錯誤", err as Error);
-      res.status(500).json({ error: "伺服器錯誤" });
+      res.status(dbErrorStatus(err)).json({ error: "伺服器錯誤" });
     }
   },
 );
@@ -460,7 +461,7 @@ router.post(
       });
     } catch (err) {
       logger.error("登入伺服器錯誤", err as Error);
-      res.status(500).json({ error: "伺服器錯誤" });
+      res.status(dbErrorStatus(err)).json({ error: "伺服器錯誤" });
     }
   },
 );
@@ -540,7 +541,7 @@ router.get(
       logger.error("取得使用者資訊失敗", err as Error, {
         userId: req.user?.userId,
       });
-      res.status(500).json({ error: "伺服器錯誤" });
+      res.status(dbErrorStatus(err)).json({ error: "伺服器錯誤" });
     }
   },
 );
@@ -565,7 +566,7 @@ router.put(
           PROFILE_PATCH_COLS,
           2,
         );
-        if (!set) throw new Error("更新個人資料:沒有任何欄位");
+        if (!set) throw new EmptyPatchError("更新個人資料:沒有任何欄位");
         data = await db.one(
           `UPDATE users SET ${set.sql} WHERE user_id = $1
            -- 明確欄位白名單：絕不回傳 password_hash / auth_provider / deleted_at 等敏感欄
@@ -590,7 +591,7 @@ router.put(
       logger.error("更新個人資料伺服器錯誤", err as Error, {
         userId: req.user?.userId,
       });
-      res.status(500).json({ error: "伺服器錯誤" });
+      res.status(dbErrorStatus(err)).json({ error: "伺服器錯誤" });
     }
   },
 );

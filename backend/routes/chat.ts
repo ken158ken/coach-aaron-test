@@ -14,7 +14,7 @@
 
 import express, { Request, Response, Router } from "express";
 import multer from "multer";
-import { badInputAsNull, db, isTooManyRows, likePattern } from "../db/index.js";
+import { badInputAsNull, db, likePattern } from "../db/index.js";
 import { authenticateToken } from "../middleware/auth.js";
 import { isAdminEmail } from "../middleware/coachAuth.js";
 import { logger } from "../utils/logger.js";
@@ -22,6 +22,15 @@ import { createNotification } from "../utils/notifications.js";
 import { IMAGE_BUCKETS } from "../utils/imageStorage.js";
 import { publishToConversation } from "../realtime/publish.js";
 import * as mediaStore from "../storage/mediaStore.js";
+import { dbErrorStatus } from "../utils/httpStatus.js";
+
+/** 正整數(使用者 id):數字或純數字字串、在 int4 範圍內;其他 → null(KD-17 / KD-20 壞輸入回 400) */
+function parsePositiveInt(v: unknown): number | null {
+  const s = typeof v === "number" ? String(v) : typeof v === "string" ? v.trim() : "";
+  if (!/^[1-9][0-9]{0,9}$/.test(s)) return null;
+  const n = Number(s);
+  return n <= 2147483647 ? n : null;
+}
 
 /** 聊天圖片 bucket（常數集中在 utils/imageStorage.ts） */
 const CHAT_IMAGE_BUCKET = IMAGE_BUCKETS.CHAT;
@@ -248,10 +257,11 @@ router.get(
         [convIds],
       );
 
-      // 各對話最後一則訊息（preview）— 已離開的人只看 left_at 之前的
+      // 各對話最後一則訊息（preview）
       // 原程式不看 error → 改成丟錯 500(§4.2 ②)。
-      // LIMIT 1000:保留 PostgREST 預設上限(§3.6,chat_messages 會一直長)。註:這表示「其他對話較新的訊息
-      // 超過 1000 則」時,較舊對話的 last_message 會是 null —— 既有行為,照抄(見 G1 回報)
+      // 刻意差異 KD-16(P-14):原本是「所有對話合起來」ORDER BY created_at DESC LIMIT 1000 再逐對話取第一筆 →
+      // 其他對話較新的訊息超過 1000 則時,較舊對話的 last_message 變成 null。改成每個對話各取自己的最後一則
+      // (DISTINCT ON;同一時間平手取 id 較大者)。≤ 1000 則時結果與舊程式相同。
       const lastMsgs = await db.many<{
         id: number;
         conversation_id: string;
@@ -262,10 +272,11 @@ router.get(
         created_at: string;
       }>(
         `SELECT id, conversation_id, sender_id, content, image_url, message_type, created_at
-           FROM chat_messages
-          WHERE conversation_id = ANY($1::uuid[])
-          ORDER BY created_at DESC
-          LIMIT 1000`,
+           FROM (SELECT DISTINCT ON (conversation_id)
+                        id, conversation_id, sender_id, content, image_url, message_type, created_at
+                   FROM chat_messages
+                  WHERE conversation_id = ANY($1::uuid[])
+                  ORDER BY conversation_id, created_at DESC, id DESC) last_per_conv`,
         [convIds],
       );
 
@@ -353,7 +364,7 @@ router.get(
         hint: e?.hint,
         code: e?.code,
       });
-      res.status(500).json({ error: "取得對話清單失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得對話清單失敗" });
     }
   },
 );
@@ -370,6 +381,13 @@ router.post(
         res.status(400).json({ error: "partnerId 無效" });
         return;
       }
+      // 刻意差異 KD-17(P-15):partnerId 不是正整數 / 對象不存在 → 400(舊:之後插成員 22P02 / 23503 → 500,
+      // 而且留下一個沒有成員的空對話)。
+      const pid = parsePositiveInt(partnerId);
+      if (pid === null) {
+        res.status(400).json({ error: "partnerId 無效" });
+        return;
+      }
 
       // 找看看是否已存在 DM
       // 原程式不看 error → 改成丟錯 500(§4.2 ②;userId 來自 JWT,只有連線類錯誤)
@@ -380,29 +398,20 @@ router.post(
       const myConvIds = mine.map((p) => p.conversation_id);
 
       if (myConvIds.length > 0) {
-        // 原程式不看 error:partnerId 不是數字(NaN → 22P02)→ 當作沒有共同對話 → 繼續往下建 DM
-        // (之後插成員才 500,且留下一個沒有成員的對話 —— 既有行為,照抄;badInputAsNull 保留這條路徑)
-        const shared =
-          (await badInputAsNull(
-            db.many<{ conversation_id: string }>(
-              `SELECT conversation_id FROM chat_participants WHERE user_id = $1 AND conversation_id = ANY($2::uuid[])`,
-              [Number(partnerId), myConvIds],
-            ),
-          )) ?? [];
+        const shared = await db.many<{ conversation_id: string }>(
+          `SELECT conversation_id FROM chat_participants WHERE user_id = $1 AND conversation_id = ANY($2::uuid[])`,
+          [pid, myConvIds],
+        );
 
         const sharedIds = shared.map((p) => p.conversation_id);
         if (sharedIds.length > 0) {
-          // 原程式 maybeSingle 不看 error:同一對人有多個 DM → PGRST116 → null → 再建一個新的(既有行為,照抄)
-          let dmConv: Record<string, unknown> | null = null;
-          try {
-            dmConv = await db.maybeOne(
-              `SELECT ${CONV_COLS} FROM chat_conversations WHERE id = ANY($1::uuid[]) AND type = 'dm'`,
-              [sharedIds],
-            );
-          } catch (e) {
-            if (!isTooManyRows(e)) throw e;
-            dmConv = null;
-          }
+          // 刻意差異 KD-18(P-16):同一對人已有多個 DM 時取最早建立的那個(舊:maybeSingle 多列 → 當作沒有 → 再建一個,
+          // 重複 DM 越來越多)。只有一個時結果與舊程式相同。
+          const dmConv = await db.maybeOne<Record<string, unknown>>(
+            `SELECT ${CONV_COLS} FROM chat_conversations WHERE id = ANY($1::uuid[]) AND type = 'dm'
+              ORDER BY created_at, id LIMIT 1`,
+            [sharedIds],
+          );
           if (dmConv) {
             res.json({ ...dmConv, _existing: true });
             return;
@@ -410,29 +419,36 @@ router.post(
         }
       }
 
-      // 建立新 DM
-      // 原程式沒有交易(對話建好、插成員失敗 → 留下空對話);照抄,不改成 db.tx(見 G1 回報)
-      const conv = await db.one<{ id: string }>(
-        `INSERT INTO chat_conversations (type, created_by) VALUES ('dm', $1) RETURNING *`,
-        [userId],
-      );
+      const partner = await db.maybeOne(`SELECT user_id FROM users WHERE user_id = $1`, [pid]);
+      if (!partner) {
+        res.status(400).json({ error: "對象不存在" });
+        return;
+      }
 
-      // 陣列 insert:json_populate_recordset(§6.1;NaN 經 JSON 變 null → 23502,與舊行為相同)
-      await db.query(
-        `INSERT INTO chat_participants (conversation_id, user_id, role)
-         SELECT conversation_id, user_id, role FROM json_populate_recordset(null::chat_participants, $1::json)`,
-        [
-          db.json([
-            { conversation_id: conv.id, user_id: userId, role: "member" },
-            { conversation_id: conv.id, user_id: Number(partnerId), role: "member" },
-          ]),
-        ],
-      );
+      // 建立新 DM:KD-17 對話與成員同一個交易(中途失敗整筆回滾,不留空對話)
+      const conv = await db.tx(async (t) => {
+        const c = await t.one<{ id: string }>(
+          `INSERT INTO chat_conversations (type, created_by) VALUES ('dm', $1) RETURNING *`,
+          [userId],
+        );
+        // 陣列 insert:json_populate_recordset(§6.1)
+        await t.query(
+          `INSERT INTO chat_participants (conversation_id, user_id, role)
+           SELECT conversation_id, user_id, role FROM json_populate_recordset(null::chat_participants, $1::json)`,
+          [
+            db.json([
+              { conversation_id: c.id, user_id: userId, role: "member" },
+              { conversation_id: c.id, user_id: pid, role: "member" },
+            ]),
+          ],
+        );
+        return c;
+      });
 
       res.json(conv);
     } catch (err) {
       logger.error("建立 DM 失敗", err as Error);
-      res.status(500).json({ error: "建立 DM 失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "建立 DM 失敗" });
     }
   },
 );
@@ -455,29 +471,42 @@ router.post(
         return;
       }
 
-      const conv = await db.one<{ id: string }>(
-        `INSERT INTO chat_conversations (type, title, created_by) VALUES ('group', $1, $2) RETURNING *`,
-        [title, userId],
-      );
+      // 刻意差異 KD-17(P-15):成員 id 不是正整數 / 不存在 → 400(舊:插成員 22P02 / 23503 → 500 且留下空群組);
+      // 群組與成員同一個交易。
+      const memberNums = memberIds.map((x: unknown) => parsePositiveInt(x));
+      if (memberNums.some((x: number | null) => x === null)) {
+        res.status(400).json({ error: "memberIds 格式錯誤" });
+        return;
+      }
+      const uniqueIds = Array.from(new Set([userId, ...(memberNums as number[])]));
+      const found = await db.many<{ user_id: number }>(`SELECT user_id FROM users WHERE user_id = ANY($1::int[])`, [uniqueIds]);
+      if (found.length !== uniqueIds.length) {
+        res.status(400).json({ error: "部分成員不存在" });
+        return;
+      }
 
-      const uniqueIds = Array.from(
-        new Set([userId, ...memberIds.map((x) => Number(x))]),
-      );
-      const rows = uniqueIds.map((uid) => ({
-        conversation_id: conv.id,
-        user_id: uid,
-        role: uid === userId ? "admin" : "member",
-      }));
-      await db.query(
-        `INSERT INTO chat_participants (conversation_id, user_id, role)
-         SELECT conversation_id, user_id, role FROM json_populate_recordset(null::chat_participants, $1::json)`,
-        [db.json(rows)],
-      );
+      const conv = await db.tx(async (t) => {
+        const c = await t.one<{ id: string }>(
+          `INSERT INTO chat_conversations (type, title, created_by) VALUES ('group', $1, $2) RETURNING *`,
+          [title, userId],
+        );
+        const rows = uniqueIds.map((uid) => ({
+          conversation_id: c.id,
+          user_id: uid,
+          role: uid === userId ? "admin" : "member",
+        }));
+        await t.query(
+          `INSERT INTO chat_participants (conversation_id, user_id, role)
+           SELECT conversation_id, user_id, role FROM json_populate_recordset(null::chat_participants, $1::json)`,
+          [db.json(rows)],
+        );
+        return c;
+      });
 
       res.json(conv);
     } catch (err) {
       logger.error("建立群組失敗", err as Error);
-      res.status(500).json({ error: "建立群組失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "建立群組失敗" });
     }
   },
 );
@@ -559,7 +588,7 @@ router.get(
         hint: e?.hint,
         code: e?.code,
       });
-      res.status(500).json({ error: "取得對話失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得對話失敗" });
     }
   },
 );
@@ -592,7 +621,7 @@ router.get(
           WHERE conversation_id = $1
             AND ($2::timestamptz IS NULL OR created_at < $2)
             AND ($3::timestamptz IS NULL OR created_at <= $3)
-          ORDER BY created_at DESC
+          ORDER BY created_at DESC, id DESC
           LIMIT $4`,
         [id, before || null, leftAt || null, limit],
       );
@@ -600,7 +629,7 @@ router.get(
       res.json(data.reverse());
     } catch (err) {
       logger.error("取得訊息失敗", err as Error);
-      res.status(500).json({ error: "取得訊息失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得訊息失敗" });
     }
   },
 );
@@ -646,7 +675,7 @@ router.post(
           await mediaStore.upload(CHAT_IMAGE_BUCKET, imagePath, file.buffer, { contentType: file.mimetype });
         } catch (upErr) {
           logger.error("圖片上傳失敗", upErr as Error);
-          res.status(500).json({ error: "圖片上傳失敗" });
+          res.status(dbErrorStatus(upErr)).json({ error: "圖片上傳失敗" });
           return;
         }
         imageUrl = mediaStore.publicUrl(CHAT_IMAGE_BUCKET, imagePath);
@@ -672,7 +701,7 @@ router.post(
       res.json(msg);
     } catch (err) {
       logger.error("送訊息失敗", err as Error);
-      res.status(500).json({ error: "送訊息失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "送訊息失敗" });
     }
   },
 );
@@ -750,7 +779,7 @@ router.post(
       res.json({ success: true });
     } catch (err) {
       logger.error("標記已讀失敗", err as Error);
-      res.status(500).json({ error: "標記已讀失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "標記已讀失敗" });
     }
   },
 );
@@ -768,11 +797,18 @@ router.post(
       const userId = Number(req.user?.userId);
       const email = req.user?.email || "";
       const id = String(req.params.id || "");
-      const { userIds } = req.body;
-      if (!Array.isArray(userIds) || userIds.length === 0) {
+      const { userIds: rawUserIds } = req.body;
+      if (!Array.isArray(rawUserIds) || rawUserIds.length === 0) {
         res.status(400).json({ error: "userIds 為必填" });
         return;
       }
+      // KD-20(P-22):同一人重複出現 → 去重(舊:ON CONFLICT 同列兩次 21000 → 500);非正整數 → 400
+      const parsedIds = rawUserIds.map((x: unknown) => parsePositiveInt(x));
+      if (parsedIds.some((x: number | null) => x === null)) {
+        res.status(400).json({ error: "userIds 格式錯誤" });
+        return;
+      }
+      const userIds = Array.from(new Set(parsedIds as number[]));
       if (!(await isAdminEmail(email))) {
         res.status(403).json({ error: "僅白名單管理員可管理成員" });
         return;
@@ -803,14 +839,17 @@ router.post(
         left_at: null,
         last_read_at: new Date().toISOString(),
       }));
-      // 陣列 upsert(§6.3 + §6.1):DO UPDATE SET = 原物件給的每一欄 = EXCLUDED.欄
+      // 陣列 upsert(§6.3 + §6.1)。刻意差異 KD-19(P-17):已在群裡的人**不動 role / last_read_at**(舊:一律覆寫成
+      // role='member' → 加一個已在群裡的管理員〔含群主自己〕會把他降成 member);被移出過的人重新加入 = 清 left_at、
+      // last_read_at 設成現在(與舊相同)。
       await db.query(
         `INSERT INTO chat_participants (conversation_id, user_id, role, left_at, last_read_at)
          SELECT conversation_id, user_id, role, left_at, last_read_at
            FROM json_populate_recordset(null::chat_participants, $1::json)
          ON CONFLICT (conversation_id, user_id) DO UPDATE
-           SET conversation_id = EXCLUDED.conversation_id, user_id = EXCLUDED.user_id, role = EXCLUDED.role,
-               left_at = EXCLUDED.left_at, last_read_at = EXCLUDED.last_read_at`,
+           SET left_at = EXCLUDED.left_at,
+               last_read_at = CASE WHEN chat_participants.left_at IS NULL THEN chat_participants.last_read_at
+                                   ELSE EXCLUDED.last_read_at END`,
         [db.json(rows)],
       );
 
@@ -842,7 +881,7 @@ router.post(
       res.json({ success: true });
     } catch (err) {
       logger.error("加成員失敗", err as Error);
-      res.status(500).json({ error: "加成員失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "加成員失敗" });
     }
   },
 );
@@ -908,7 +947,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       logger.error("移除成員失敗", err as Error);
-      res.status(500).json({ error: "移除成員失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "移除成員失敗" });
     }
   },
 );
@@ -951,7 +990,7 @@ router.get(
         hint: e?.hint,
         code: e?.code,
       });
-      res.status(500).json({ error: "搜尋用戶失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "搜尋用戶失敗" });
     }
   },
 );
@@ -993,7 +1032,7 @@ router.get(
       res.json(result);
     } catch (err) {
       logger.error("取得 admin 列表失敗", err as Error);
-      res.status(500).json({ error: "取得 admin 列表失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得 admin 列表失敗" });
     }
   },
 );

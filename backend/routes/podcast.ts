@@ -8,6 +8,7 @@
 import express, { Request, Response, Router } from "express";
 import { db, patchSet } from "../db/index.js";
 import { authenticateToken, requireAdmin } from "../middleware/auth.js";
+import { dbErrorStatus, EmptyPatchError } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -40,7 +41,7 @@ router.get("/", async (_req: Request, res: Response): Promise<void> => {
     res.json(rows);
   } catch (err) {
     console.error("Get podcast episodes error:", err);
-    res.status(500).json({ error: "取得 Podcast 單集失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得 Podcast 單集失敗" });
   }
 });
 
@@ -62,7 +63,7 @@ router.get(
       res.json(rows);
     } catch (err) {
       console.error("Get all podcast episodes error:", err);
-      res.status(500).json({ error: "取得 Podcast 單集失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得 Podcast 單集失敗" });
     }
   },
 );
@@ -116,7 +117,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error("Create podcast episode error:", err);
-      res.status(500).json({ error: "新增 Podcast 單集失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "新增 Podcast 單集失敗" });
     }
   },
 );
@@ -163,7 +164,7 @@ router.put(
 
       // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;這裡同樣走到 catch → 500
       const set = patchSet(updateData, PODCAST_PATCH_COLS, 2);
-      if (!set) throw new Error("更新 Podcast 單集:沒有任何欄位");
+      if (!set) throw new EmptyPatchError("更新 Podcast 單集:沒有任何欄位");
       const data = await db.one(
         `UPDATE podcast_episodes SET ${set.sql} WHERE id = $1 RETURNING *`,
         [id, ...set.values],
@@ -171,7 +172,7 @@ router.put(
       res.json(data);
     } catch (err) {
       console.error("Update podcast episode error:", err);
-      res.status(500).json({ error: "更新 Podcast 單集失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新 Podcast 單集失敗" });
     }
   },
 );
@@ -191,7 +192,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       console.error("Delete podcast episode error:", err);
-      res.status(500).json({ error: "刪除 Podcast 單集失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除 Podcast 單集失敗" });
     }
   },
 );

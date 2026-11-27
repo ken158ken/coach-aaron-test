@@ -16,6 +16,7 @@
 import express, { Request, Response, Router } from "express";
 import { logger } from "../utils/logger.js";
 import rateLimit from "express-rate-limit";
+import { dbErrorStatus } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -240,7 +241,7 @@ router.post(
       });
     } catch (err) {
       logger.error("聯絡表單處理錯誤", err as Error);
-      res.status(500).json({ error: "處理失敗，請稍後再試" });
+      res.status(dbErrorStatus(err)).json({ error: "處理失敗，請稍後再試" });
     }
   },
 );

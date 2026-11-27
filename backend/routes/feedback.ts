@@ -37,6 +37,7 @@ import { createRateLimiter } from "../middleware/rateLimiter.js";
 import { sanitizeSearchQuery } from "../utils/sanitizer.js";
 import { logger } from "../utils/logger.js";
 import { createNotification } from "../utils/notifications.js";
+import { dbErrorStatus } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -474,7 +475,7 @@ router.get(
           `SELECT id, user_id, title, status, created_at, updated_at
              FROM feedback_threads
             WHERE ${THREADS_LIST_WHERE}
-            ORDER BY updated_at DESC
+            ORDER BY updated_at DESC, id DESC
             LIMIT $3 OFFSET $4`,
           [status, pattern, take, skip],
         ),
@@ -491,7 +492,7 @@ router.get(
       });
     } catch (err) {
       logger.error("取得反饋管理列表失敗", err as Error);
-      res.status(500).json({ error: "取得反饋管理列表失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得反饋管理列表失敗" });
     }
   },
 );
@@ -518,7 +519,7 @@ router.get(
       res.json({ total: total || 0, ...byStatus });
     } catch (err) {
       logger.error("取得反饋統計失敗", err as Error);
-      res.status(500).json({ error: "取得反饋統計失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得反饋統計失敗" });
     }
   },
 );
@@ -594,7 +595,7 @@ router.post(
       res.status(201).json({ id: thread.id });
     } catch (err) {
       logger.error("建立反饋失敗", err as Error);
-      res.status(500).json({ error: "建立反饋失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "建立反饋失敗" });
     }
   },
 );
@@ -630,7 +631,7 @@ router.get(
       });
     } catch (err) {
       logger.error("取得反饋詳情失敗（admin）", err as Error);
-      res.status(500).json({ error: "取得反饋詳情失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得反饋詳情失敗" });
     }
   },
 );
@@ -704,7 +705,7 @@ router.post(
       res.status(201).json({ id: message.id });
     } catch (err) {
       logger.error("反饋回覆失敗", err as Error);
-      res.status(500).json({ error: "回覆失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "回覆失敗" });
     }
   },
 );
@@ -734,7 +735,7 @@ router.put(
       res.json(data);
     } catch (err) {
       logger.error("切換反饋狀態失敗", err as Error);
-      res.status(500).json({ error: "切換狀態失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "切換狀態失敗" });
     }
   },
 );
@@ -767,7 +768,7 @@ router.put(
       res.json(data);
     } catch (err) {
       logger.error("編輯反饋標題失敗", err as Error);
-      res.status(500).json({ error: "編輯標題失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "編輯標題失敗" });
     }
   },
 );
@@ -810,7 +811,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       logger.error("刪除反饋失敗", err as Error);
-      res.status(500).json({ error: "刪除失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除失敗" });
     }
   },
 );
@@ -889,7 +890,7 @@ router.get(
       res.send(buf);
     } catch (err) {
       logger.error("串流反饋圖片失敗", err as Error);
-      res.status(500).json({ error: "讀取圖片失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "讀取圖片失敗" });
     }
   },
 );
@@ -941,7 +942,7 @@ router.put(
       res.json(data);
     } catch (err) {
       logger.error("編輯反饋訊息失敗", err as Error);
-      res.status(500).json({ error: "編輯訊息失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "編輯訊息失敗" });
     }
   },
 );
@@ -1000,7 +1001,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       logger.error("刪除反饋訊息失敗", err as Error);
-      res.status(500).json({ error: "刪除訊息失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除訊息失敗" });
     }
   },
 );

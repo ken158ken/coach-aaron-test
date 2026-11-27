@@ -26,6 +26,7 @@ import { authenticateToken, requireAdmin, optionalAuth } from "../middleware/aut
 import { sanitizeId, sanitizeSearchQuery } from "../utils/sanitizer.js";
 import { logger } from "../utils/logger.js";
 import { IMAGE_BUCKETS, deleteFolder } from "../utils/imageStorage.js";
+import { dbErrorStatus, EmptyPatchError } from "../utils/httpStatus.js";
 
 /** LP 專案圖片 bucket（常數集中在 utils/imageStorage.ts） */
 const LP_IMAGE_BUCKET = IMAGE_BUCKETS.LANDING;
@@ -136,7 +137,7 @@ router.get("/templates", async (req: Request, res: Response): Promise<void> => {
     });
   } catch (err) {
     logger.error("landing templates 列表失敗", err);
-    sendError(res, 500, "無法取得模板列表");
+    sendError(res, dbErrorStatus(err), "無法取得模板列表");
   }
 });
 
@@ -184,7 +185,7 @@ router.get("/templates/:id", async (req: Request, res: Response): Promise<void> 
     res.json({ template, sections: sections ?? [], fields: fields ?? [], options });
   } catch (err) {
     logger.error("landing template 詳情失敗", err);
-    sendError(res, 500, "無法取得模板詳情");
+    sendError(res, dbErrorStatus(err), "無法取得模板詳情");
   }
 });
 
@@ -245,7 +246,7 @@ router.get("/projects/slug/:slug", async (req: Request, res: Response): Promise<
     res.json({ project, resolvedFields });
   } catch (err) {
     logger.error("landing project slug 查詢失敗", err);
-    sendError(res, 500, "無法取得頁面資料");
+    sendError(res, dbErrorStatus(err), "無法取得頁面資料");
   }
 });
 
@@ -278,7 +279,7 @@ router.get("/projects", authenticateToken, requireAdmin, async (req: Request, re
                  ) x) AS lp_templates
            FROM lp_projects p
           WHERE ${PROJECT_LIST_WHERE}
-          ORDER BY p.updated_at DESC
+          ORDER BY p.updated_at DESC, p.id DESC
           LIMIT $2 OFFSET $3`,
         [...params, take, skip],
       ),
@@ -294,7 +295,7 @@ router.get("/projects", authenticateToken, requireAdmin, async (req: Request, re
     });
   } catch (err) {
     logger.error("landing projects 列表失敗", err);
-    sendError(res, 500, "無法取得專案列表");
+    sendError(res, dbErrorStatus(err), "無法取得專案列表");
   }
 });
 
@@ -378,7 +379,7 @@ router.post("/projects", authenticateToken, requireAdmin, async (req: Request, r
     res.status(201).json(data);
   } catch (err) {
     logger.error("建立 LP 專案失敗", err);
-    sendError(res, 500, "建立專案失敗");
+    sendError(res, dbErrorStatus(err), "建立專案失敗");
   }
 });
 
@@ -404,7 +405,7 @@ router.get("/projects/published", async (req: Request, res: Response): Promise<v
     res.json({ data, total: count });
   } catch (err) {
     logger.error("landing published projects 列表失敗", err);
-    sendError(res, 500, "無法取得頁面列表");
+    sendError(res, dbErrorStatus(err), "無法取得頁面列表");
   }
 });
 
@@ -441,7 +442,7 @@ router.get("/projects/:id", authenticateToken, requireAdmin, async (req: Request
     res.json({ project, resolvedFields });
   } catch (err) {
     logger.error("landing project 詳情失敗", err);
-    sendError(res, 500, "無法取得專案詳情");
+    sendError(res, dbErrorStatus(err), "無法取得專案詳情");
   }
 });
 
@@ -492,7 +493,7 @@ router.put("/projects/:id", authenticateToken, requireAdmin, async (req: Request
     const patch: Record<string, unknown> = { ...updates };
     if (patch.settings_json !== undefined && patch.settings_json !== null) patch.settings_json = db.json(patch.settings_json);
     const set = patchSet(patch, ALLOWED_FIELDS, 2);
-    if (!set) throw new Error("lp_projects 更新:沒有任何欄位");
+    if (!set) throw new EmptyPatchError("lp_projects 更新:沒有任何欄位");
     // 0 列 → 舊程式 single() 報 PGRST116 → 500(下面的 404 分支原本就到不了);db.one 0 列同樣 throw → 500
     const data = await db.one(
       `WITH p AS (
@@ -512,7 +513,7 @@ router.put("/projects/:id", authenticateToken, requireAdmin, async (req: Request
     res.json(data);
   } catch (err) {
     logger.error("更新 LP 專案失敗", err);
-    sendError(res, 500, "更新專案失敗");
+    sendError(res, dbErrorStatus(err), "更新專案失敗");
   }
 });
 
@@ -582,7 +583,7 @@ router.put(
       res.json({ updated: data?.length ?? 0, data: data ?? [] });
     } catch (err) {
       logger.error("更新 LP 專案欄位值失敗", err);
-      sendError(res, 500, "更新欄位值失敗");
+      sendError(res, dbErrorStatus(err), "更新欄位值失敗");
     }
   },
 );
@@ -610,7 +611,7 @@ router.delete("/projects/:id", authenticateToken, requireAdmin, async (req: Requ
     res.json({ success: true });
   } catch (err) {
     logger.error("刪除 LP 專案失敗", err);
-    sendError(res, 500, "刪除專案失敗");
+    sendError(res, dbErrorStatus(err), "刪除專案失敗");
   }
 });
 
@@ -637,7 +638,7 @@ router.get("/templates/:id/variants", async (req: Request, res: Response): Promi
     res.json({ variants: data });
   } catch (err) {
     logger.error("取得 variant 失敗", err);
-    sendError(res, 500, "取得樣式方案失敗");
+    sendError(res, dbErrorStatus(err), "取得樣式方案失敗");
   }
 });
 
@@ -679,7 +680,7 @@ router.post(
       res.json({ url: publicUrl, path: filename });
     } catch (err) {
       logger.error("LP 圖片上傳失敗", { error: (err as Error).message });
-      sendError(res, 500, "圖片上傳失敗，請稍後再試");
+      sendError(res, dbErrorStatus(err), "圖片上傳失敗，請稍後再試");
     }
   },
 );
@@ -706,7 +707,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       logger.error("LP 圖片刪除失敗", err);
-      sendError(res, 500, "圖片刪除失敗");
+      sendError(res, dbErrorStatus(err), "圖片刪除失敗");
     }
   },
 );
@@ -841,7 +842,7 @@ router.post("/leads", leadLimiter, async (req: Request, res: Response) => {
     res.json({ success: true, stored, mailed });
   } catch (err) {
     logger.error("LP lead 送出失敗", err);
-    sendError(res, 500, "送出失敗，請稍後再試");
+    sendError(res, dbErrorStatus(err), "送出失敗，請稍後再試");
   }
 });
 
@@ -897,7 +898,7 @@ router.get(
         db.many(
           `SELECT ${LEAD_LIST_COLUMNS} FROM lp_leads
             WHERE ${LEAD_LIST_WHERE}
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id DESC
             LIMIT $3 OFFSET $4`,
           [...params, take, skip],
         ),
@@ -913,7 +914,7 @@ router.get(
       });
     } catch (err) {
       logger.error("取得報名列表失敗", err);
-      sendError(res, 500, "無法取得報名列表");
+      sendError(res, dbErrorStatus(err), "無法取得報名列表");
     }
   },
 );
@@ -940,7 +941,7 @@ router.get(
       res.json({ total: total || 0, ...byStatus });
     } catch (err) {
       logger.error("取得報名統計失敗", err);
-      sendError(res, 500, "無法取得報名統計");
+      sendError(res, dbErrorStatus(err), "無法取得報名統計");
     }
   },
 );
@@ -963,7 +964,7 @@ router.get(
       res.json(data);
     } catch (err) {
       logger.error("取得報名詳情失敗", err);
-      sendError(res, 500, "無法取得報名詳情");
+      sendError(res, dbErrorStatus(err), "無法取得報名詳情");
     }
   },
 );
@@ -995,7 +996,7 @@ router.put(
       res.json(data);
     } catch (err) {
       logger.error("切換報名狀態失敗", err);
-      sendError(res, 500, "切換狀態失敗");
+      sendError(res, dbErrorStatus(err), "切換狀態失敗");
     }
   },
 );
@@ -1023,7 +1024,7 @@ router.put(
       res.json(data);
     } catch (err) {
       logger.error("更新報名備註失敗", err);
-      sendError(res, 500, "更新備註失敗");
+      sendError(res, dbErrorStatus(err), "更新備註失敗");
     }
   },
 );
@@ -1051,7 +1052,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       logger.error("刪除報名失敗", err);
-      sendError(res, 500, "刪除失敗");
+      sendError(res, dbErrorStatus(err), "刪除失敗");
     }
   },
 );

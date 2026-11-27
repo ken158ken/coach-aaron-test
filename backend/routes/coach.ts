@@ -34,6 +34,7 @@ import { logger } from "../utils/logger.js";
 import { createNotification } from "../utils/notifications.js";
 import { toZonedTime } from "date-fns-tz/toZonedTime";
 import { format } from "date-fns/format";
+import { dbErrorStatus, EmptyPatchError } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -69,7 +70,7 @@ router.get("/profile", async (_req: Request, res: Response): Promise<void> => {
     res.json(data);
   } catch (err) {
     console.error("Get coach profile error:", err);
-    res.status(500).json({ error: "取得教練資料失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得教練資料失敗" });
   }
 });
 
@@ -93,7 +94,7 @@ router.get(
       res.json(data);
     } catch (err) {
       console.error("Get availability error:", err);
-      res.status(500).json({ error: "取得可預約時段失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得可預約時段失敗" });
     }
   },
 );
@@ -118,7 +119,7 @@ router.get(
       res.json(data);
     } catch (err) {
       console.error("Get time-off error:", err);
-      res.status(500).json({ error: "取得休假資料失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得休假資料失敗" });
     }
   },
 );
@@ -165,7 +166,7 @@ router.put(
 
       // 空 patch:原本 PostgREST 不更新、回 0 列 → .single() 錯 → 500(規範 §6.2)
       const set = patchSet(patch, COACH_PROFILE_PATCH_COLS, 2);
-      if (!set) throw new Error("更新教練設定:沒有任何欄位");
+      if (!set) throw new EmptyPatchError("更新教練設定:沒有任何欄位");
       const data = await db.one(
         `UPDATE coach_profile SET ${set.sql} WHERE id = $1
          RETURNING id, display_name, timezone, default_slot_minutes, buffer_minutes, booking_notice_hours,
@@ -175,7 +176,7 @@ router.put(
       res.json(data);
     } catch (err) {
       console.error("Update coach profile error:", err);
-      res.status(500).json({ error: "更新教練設定失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新教練設定失敗" });
     }
   },
 );
@@ -197,7 +198,7 @@ router.get(
       res.json(data);
     } catch (err) {
       console.error("Get coach full profile error:", err);
-      res.status(500).json({ error: "取得教練資料失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得教練資料失敗" });
     }
   },
 );
@@ -229,7 +230,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error("Create availability error:", err);
-      res.status(500).json({ error: "新增時段失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "新增時段失敗" });
     }
   },
 );
@@ -250,7 +251,7 @@ router.put(
       if (isActive !== undefined) patch.is_active = isActive;
       // 空 patch / 0 列(不存在或不是這位教練的)/ id 格式錯 → 原本都是 .single() 錯 → 500
       const set = patchSet(patch, AVAILABILITY_PATCH_COLS, 3);
-      if (!set) throw new Error("更新時段:沒有任何欄位");
+      if (!set) throw new EmptyPatchError("更新時段:沒有任何欄位");
       const data = await db.one(
         `UPDATE coach_availability_rules SET ${set.sql} WHERE id = $1 AND coach_id = $2 RETURNING *`,
         [id, req.coach!.id, ...set.values],
@@ -258,7 +259,7 @@ router.put(
       res.json(data);
     } catch (err) {
       console.error("Update availability error:", err);
-      res.status(500).json({ error: "更新時段失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新時段失敗" });
     }
   },
 );
@@ -278,7 +279,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       console.error("Delete availability error:", err);
-      res.status(500).json({ error: "刪除時段失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除時段失敗" });
     }
   },
 );
@@ -303,7 +304,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error("Create time-off error:", err);
-      res.status(500).json({ error: "新增休假失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "新增休假失敗" });
     }
   },
 );
@@ -320,7 +321,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       console.error("Delete time-off error:", err);
-      res.status(500).json({ error: "刪除休假失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除休假失敗" });
     }
   },
 );
@@ -351,7 +352,7 @@ router.get(
       });
     } catch (err) {
       console.error("Get Google status error:", err);
-      res.status(500).json({ error: "查詢狀態失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "查詢狀態失敗" });
     }
   },
 );
@@ -383,7 +384,7 @@ router.get(
       res.redirect(url);
     } catch (err) {
       console.error("Google connect redirect error:", err);
-      res.status(500).json({ error: "啟動授權失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "啟動授權失敗" });
     }
   },
 );
@@ -504,7 +505,7 @@ router.post(
       res.json({ success: true });
     } catch (err) {
       console.error("Disconnect Google error:", err);
-      res.status(500).json({ error: "解除連結失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "解除連結失敗" });
     }
   },
 );

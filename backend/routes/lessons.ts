@@ -31,6 +31,7 @@ import {
 } from "../utils/imageUrl.js";
 import { finalizeImageUrl, replaceCleanup } from "../utils/imageStorage.js";
 import { uploadBase64AsTemp } from "./uploads.js";
+import { dbErrorStatus, EmptyPatchError } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -58,7 +59,7 @@ router.get("/", async (_req: Request, res: Response): Promise<void> => {
     res.json(rows);
   } catch (err) {
     logger.error("取得教學影片列表失敗", err as Error);
-    res.status(500).json({ error: "取得教學影片失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得教學影片失敗" });
   }
 });
 
@@ -89,7 +90,7 @@ router.get("/:id", async (req: Request, res: Response): Promise<void> => {
     res.json(data);
   } catch (err) {
     logger.error("取得教學影片失敗", err as Error);
-    res.status(500).json({ error: "取得教學影片失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得教學影片失敗" });
   }
 });
 
@@ -108,7 +109,7 @@ router.get(
       res.json(rows);
     } catch (err) {
       logger.error("admin 取得教學影片失敗", err as Error);
-      res.status(500).json({ error: "取得教學影片失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得教學影片失敗" });
     }
   },
 );
@@ -265,7 +266,7 @@ router.post(
       res.json(data);
     } catch (err) {
       logger.error("新增教學影片失敗", err as Error);
-      res.status(500).json({ error: "新增教學影片失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "新增教學影片失敗" });
     }
   },
 );
@@ -413,7 +414,7 @@ router.put(
         LESSON_PATCH_COLS,
         2,
       );
-      if (!set) throw new Error("更新教學影片:沒有任何欄位");
+      if (!set) throw new EmptyPatchError("更新教學影片:沒有任何欄位");
       const data = await db.one(`UPDATE lesson_videos SET ${set.sql} WHERE id = $1 RETURNING *`, [id, ...set.values]);
 
       if (thumbnailChanged) {
@@ -423,7 +424,7 @@ router.put(
       res.json(data);
     } catch (err) {
       logger.error("更新教學影片失敗", err as Error);
-      res.status(500).json({ error: "更新教學影片失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新教學影片失敗" });
     }
   },
 );
@@ -444,7 +445,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       logger.error("刪除教學影片失敗", err as Error);
-      res.status(500).json({ error: "刪除教學影片失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除教學影片失敗" });
     }
   },
 );
@@ -502,7 +503,7 @@ router.post(
         return;
       }
       logger.error("上傳教學影片截圖失敗", err as Error);
-      res.status(500).json({ error: "上傳截圖失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "上傳截圖失敗" });
     }
   },
 );

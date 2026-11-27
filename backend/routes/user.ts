@@ -8,6 +8,7 @@ import sharp from "sharp";
 import { db, badInputAsNull, patchSet } from "../db/index.js";
 import { authenticateToken } from "../middleware/auth.js";
 import { logSecurityEvent } from "../utils/sanitizer.js";
+import { dbErrorStatus, EmptyPatchError } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -62,7 +63,7 @@ router.get(
       res.json(data);
     } catch (err) {
       console.error("Get user courses error:", err);
-      res.status(500).json({ error: "取得購買課程失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得購買課程失敗" });
     }
   },
 );
@@ -126,7 +127,7 @@ router.get(
       });
     } catch (err) {
       console.error("Check course access error:", err);
-      res.status(500).json({ error: "檢查課程權限失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "檢查課程權限失敗" });
     }
   },
 );
@@ -164,7 +165,7 @@ router.get(
       res.json(data);
     } catch (err) {
       console.error("Get user profile error:", err);
-      res.status(500).json({ error: "取得個人資料失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得個人資料失敗" });
     }
   },
 );
@@ -326,7 +327,7 @@ router.put(
 
       // updateData 至少有 updated_at → set 不會是 null
       const set = patchSet(updateData, PROFILE_PATCH_COLS, 2);
-      if (!set) throw new Error("沒有要更新的欄位"); // 不會發生(上面已檢查)
+      if (!set) throw new EmptyPatchError("沒有要更新的欄位"); // 不會發生(上面已檢查)
       let data: Record<string, unknown> | null;
       try {
         data = await db.maybeOne(
@@ -459,7 +460,7 @@ router.post(
       });
     } catch (err) {
       console.error("Upload avatar error:", err);
-      res.status(500).json({ error: "頭像上傳失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "頭像上傳失敗" });
     }
   },
 );
@@ -489,7 +490,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       console.error("Delete avatar error:", err);
-      res.status(500).json({ error: "刪除頭像失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除頭像失敗" });
     }
   },
 );

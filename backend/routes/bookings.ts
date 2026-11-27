@@ -36,6 +36,7 @@ import {
 } from "../utils/googleCalendar.js";
 import { logger } from "../utils/logger.js";
 import { createNotification } from "../utils/notifications.js";
+import { dbErrorStatus } from "../utils/httpStatus.js";
 
 /** 取教練 user_id（給通知教練用） */
 async function getCoachUserId(coachId: number): Promise<number | null> {
@@ -256,7 +257,7 @@ router.get(
       res.json(slots);
     } catch (err) {
       console.error("Get slots error:", err);
-      res.status(500).json({ error: "取得時段失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得時段失敗" });
     }
   },
 );
@@ -348,7 +349,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error("Create booking error:", err);
-      res.status(500).json({ error: "送出預約失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "送出預約失敗" });
     }
   },
 );
@@ -364,7 +365,7 @@ router.get(
       res.json(rows);
     } catch (err) {
       console.error("Get my bookings error:", err);
-      res.status(500).json({ error: "取得預約失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得預約失敗" });
     }
   },
 );
@@ -464,7 +465,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error("Cancel booking error:", err);
-      res.status(500).json({ error: "取消預約失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取消預約失敗" });
     }
   },
 );
@@ -495,7 +496,7 @@ router.get(
       res.json(rows);
     } catch (err) {
       console.error("Get all bookings error:", err);
-      res.status(500).json({ error: "取得預約失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得預約失敗" });
     }
   },
 );
@@ -512,7 +513,7 @@ router.get(
       res.json(rows);
     } catch (err) {
       console.error("Get pending bookings error:", err);
-      res.status(500).json({ error: "取得待審核預約失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得待審核預約失敗" });
     }
   },
 );
@@ -616,7 +617,7 @@ router.post(
       res.json(data);
     } catch (err) {
       logger.error("Approve booking failed", err as Error);
-      res.status(500).json({ error: "批准預約失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "批准預約失敗" });
     }
   },
 );
@@ -667,7 +668,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error("Reject booking error:", err);
-      res.status(500).json({ error: "拒絕預約失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "拒絕預約失敗" });
     }
   },
 );
@@ -738,7 +739,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error("Coach cancel error:", err);
-      res.status(500).json({ error: "取消預約失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取消預約失敗" });
     }
   },
 );

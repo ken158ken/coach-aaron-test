@@ -18,6 +18,7 @@ import {
   finalizeImageUrl,
   replaceCleanup,
 } from "../utils/imageStorage.js";
+import { dbErrorStatus, EmptyPatchError } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -49,7 +50,7 @@ router.get("/testimonials", async (_req: Request, res: Response): Promise<void> 
     res.json(data);
   } catch (err) {
     console.error("Get testimonial slides error:", err);
-    res.status(500).json({ error: "取得學員見證失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得學員見證失敗" });
   }
 });
 
@@ -64,7 +65,7 @@ router.get("/testimonials/config", async (_req: Request, res: Response): Promise
     res.json(data || { interval_ms: 4000, is_published: true, card_layout: "portrait" });
   } catch (err) {
     console.error("Get testimonial config error:", err);
-    res.status(500).json({ error: "取得幻燈片設定失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得幻燈片設定失敗" });
   }
 });
 
@@ -83,7 +84,7 @@ router.get("/gallery", async (_req: Request, res: Response): Promise<void> => {
     res.json(data);
   } catch (err) {
     console.error("Get gallery slides error:", err);
-    res.status(500).json({ error: "取得相片輪播失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得相片輪播失敗" });
   }
 });
 
@@ -97,7 +98,7 @@ router.get("/gallery/config", async (_req: Request, res: Response): Promise<void
     res.json(data || { is_published: true });
   } catch (err) {
     console.error("Get gallery config error:", err);
-    res.status(500).json({ error: "取得相片輪播設定失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得相片輪播設定失敗" });
   }
 });
 
@@ -119,7 +120,7 @@ router.get(
       res.json(data);
     } catch (err) {
       console.error("Get all testimonial slides error:", err);
-      res.status(500).json({ error: "取得學員見證失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得學員見證失敗" });
     }
   },
 );
@@ -173,7 +174,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error("Create testimonial slide error:", err);
-      res.status(500).json({ error: "新增學員見證失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "新增學員見證失敗" });
     }
   },
 );
@@ -192,7 +193,7 @@ router.get(
       res.json(data || { id: 1, interval_ms: 4000, is_published: true, card_layout: "portrait" });
     } catch (err) {
       console.error("Get testimonial config (admin) error:", err);
-      res.status(500).json({ error: "取得幻燈片設定失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得幻燈片設定失敗" });
     }
   },
 );
@@ -231,12 +232,12 @@ router.put(
 
       // 空 PATCH → 舊程式 single() 報 PGRST116 → 500;這裡同樣 throw → 500
       const set = patchSet(updateData, TESTIMONIAL_CONFIG_PATCH_COLS, 1);
-      if (!set) throw new Error("testimonial_config 更新:沒有任何欄位");
+      if (!set) throw new EmptyPatchError("testimonial_config 更新:沒有任何欄位");
       const data = await db.one(`UPDATE testimonial_config SET ${set.sql} WHERE id = 1 RETURNING *`, set.values);
       res.json(data);
     } catch (err) {
       console.error("Update testimonial config error:", err);
-      res.status(500).json({ error: "更新幻燈片設定失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新幻燈片設定失敗" });
     }
   },
 );
@@ -284,7 +285,7 @@ router.put(
 
       // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;db.one 0 列同樣 throw → 500
       const set = patchSet(updateData, TESTIMONIAL_PATCH_COLS, 2);
-      if (!set) throw new Error("testimonial_slides 更新:沒有任何欄位");
+      if (!set) throw new EmptyPatchError("testimonial_slides 更新:沒有任何欄位");
       const data = await db.one(`UPDATE testimonial_slides SET ${set.sql} WHERE id = $1 RETURNING *`, [id, ...set.values]);
 
       if (imageUrl !== undefined) {
@@ -294,7 +295,7 @@ router.put(
       res.json(data);
     } catch (err) {
       console.error("Update testimonial slide error:", err);
-      res.status(500).json({ error: "更新學員見證失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新學員見證失敗" });
     }
   },
 );
@@ -318,7 +319,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       console.error("Delete testimonial slide error:", err);
-      res.status(500).json({ error: "刪除學員見證失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除學員見證失敗" });
     }
   },
 );
@@ -341,7 +342,7 @@ router.get(
       res.json(data);
     } catch (err) {
       console.error("Get all gallery slides error:", err);
-      res.status(500).json({ error: "取得相片輪播失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得相片輪播失敗" });
     }
   },
 );
@@ -395,7 +396,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error("Create gallery slide error:", err);
-      res.status(500).json({ error: "新增相片失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "新增相片失敗" });
     }
   },
 );
@@ -414,7 +415,7 @@ router.get(
       res.json(data || { id: 1, is_published: true });
     } catch (err) {
       console.error("Get gallery config (admin) error:", err);
-      res.status(500).json({ error: "取得相片輪播設定失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得相片輪播設定失敗" });
     }
   },
 );
@@ -433,12 +434,12 @@ router.put(
 
       // isPublished 沒給 → 原本 supabase-js 丟掉該鍵 = 空 PATCH → single() PGRST116 → 500
       const set = patchSet({ is_published: isPublished }, ["is_published"], 1);
-      if (!set) throw new Error("gallery_config 更新:沒有任何欄位");
+      if (!set) throw new EmptyPatchError("gallery_config 更新:沒有任何欄位");
       const data = await db.one(`UPDATE gallery_config SET ${set.sql} WHERE id = 1 RETURNING *`, set.values);
       res.json(data);
     } catch (err) {
       console.error("Update gallery config error:", err);
-      res.status(500).json({ error: "更新相片輪播設定失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新相片輪播設定失敗" });
     }
   },
 );
@@ -484,7 +485,7 @@ router.put(
 
       // 空 PATCH / 0 列 → 舊程式 single() 報 PGRST116 → 500;db.one 0 列同樣 throw → 500
       const set = patchSet(updateData, GALLERY_PATCH_COLS, 2);
-      if (!set) throw new Error("gallery_slides 更新:沒有任何欄位");
+      if (!set) throw new EmptyPatchError("gallery_slides 更新:沒有任何欄位");
       const data = await db.one(`UPDATE gallery_slides SET ${set.sql} WHERE id = $1 RETURNING *`, [id, ...set.values]);
 
       if (imageUrl !== undefined) {
@@ -494,7 +495,7 @@ router.put(
       res.json(data);
     } catch (err) {
       console.error("Update gallery slide error:", err);
-      res.status(500).json({ error: "更新相片失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新相片失敗" });
     }
   },
 );
@@ -518,7 +519,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       console.error("Delete gallery slide error:", err);
-      res.status(500).json({ error: "刪除相片失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除相片失敗" });
     }
   },
 );

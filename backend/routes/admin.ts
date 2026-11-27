@@ -8,6 +8,7 @@ import { db, badInputAsNull, isUniqueViolation, likePattern, patchSet, rangeToLi
 import { authenticateToken, requireAdmin } from "../middleware/auth.js";
 import { UpdateUserData, UpdateWhitelistData } from "../types/database.js";
 import { sanitizeSearchQuery } from "../utils/sanitizer.js";
+import { dbErrorStatus, EmptyPatchError } from "../utils/httpStatus.js";
 
 const router: Router = express.Router();
 
@@ -38,7 +39,7 @@ const ORDERS_LIST_SQL = `
           ) i), '[]'::jsonb) AS order_items
     FROM orders o
    WHERE ($1::text IS NULL OR o.status = $1)
-   ORDER BY o.created_at DESC
+   ORDER BY o.created_at DESC, o.order_id DESC
    LIMIT $2 OFFSET $3`;
 const ORDERS_COUNT_SQL = `SELECT count(*) FROM orders o WHERE ($1::text IS NULL OR o.status = $1)`;
 
@@ -74,7 +75,7 @@ router.get("/users", async (req: Request, res: Response): Promise<void> => {
                 is_active, email_verified, last_login_at, created_at
            FROM users
           WHERE ${USERS_LIST_WHERE}
-          ORDER BY created_at DESC
+          ORDER BY created_at DESC, user_id DESC
           LIMIT $2 OFFSET $3`,
         [pattern, take, skip],
       ),
@@ -105,7 +106,7 @@ router.get("/users", async (req: Request, res: Response): Promise<void> => {
     });
   } catch (err) {
     console.error("Get users error:", err);
-    res.status(500).json({ error: "取得使用者失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得使用者失敗" });
   }
 });
 
@@ -124,7 +125,7 @@ router.put("/users/:id", async (req: Request, res: Response): Promise<void> => {
 
     // 空 PATCH 或 0 列 → 舊程式 single() 報 PGRST116 → 500;這裡同樣走到 catch → 500
     const set = patchSet({ ...updateData }, USER_PATCH_COLS, 2);
-    if (!set) throw new Error("更新使用者:沒有任何欄位");
+    if (!set) throw new EmptyPatchError("更新使用者:沒有任何欄位");
     const data = await db.one(
       `UPDATE users SET ${set.sql} WHERE user_id = $1 RETURNING *`,
       [id, ...set.values],
@@ -132,7 +133,7 @@ router.put("/users/:id", async (req: Request, res: Response): Promise<void> => {
     res.json(data);
   } catch (err) {
     console.error("Update user error:", err);
-    res.status(500).json({ error: "更新使用者失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "更新使用者失敗" });
   }
 });
 
@@ -153,7 +154,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       console.error("Delete user error:", err);
-      res.status(500).json({ error: "刪除使用者失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除使用者失敗" });
     }
   },
 );
@@ -172,7 +173,7 @@ router.get("/whitelist", async (req: Request, res: Response): Promise<void> => {
     res.json(data);
   } catch (err) {
     console.error("Get whitelist error:", err);
-    res.status(500).json({ error: "取得白名單失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得白名單失敗" });
   }
 });
 
@@ -211,7 +212,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error("Add whitelist error:", err);
-      res.status(500).json({ error: "新增白名單失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "新增白名單失敗" });
     }
   },
 );
@@ -235,7 +236,7 @@ router.put(
       if (isActive !== undefined) updateData.is_active = isActive;
 
       const set = patchSet({ ...updateData }, WHITELIST_PATCH_COLS, 2);
-      if (!set) throw new Error("更新白名單:沒有任何欄位");
+      if (!set) throw new EmptyPatchError("更新白名單:沒有任何欄位");
       const data = await db.one(
         `UPDATE admin_whitelist SET ${set.sql} WHERE whitelist_id = $1 RETURNING *`,
         [id, ...set.values],
@@ -243,7 +244,7 @@ router.put(
       res.json(data);
     } catch (err) {
       console.error("Update whitelist error:", err);
-      res.status(500).json({ error: "更新白名單失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新白名單失敗" });
     }
   },
 );
@@ -292,7 +293,7 @@ router.post(
       res.json(data);
     } catch (err) {
       console.error("Toggle whitelist error:", err);
-      res.status(500).json({ error: "切換狀態失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "切換狀態失敗" });
     }
   },
 );
@@ -321,7 +322,7 @@ router.delete(
       res.json({ success: true });
     } catch (err) {
       console.error("Delete whitelist error:", err);
-      res.status(500).json({ error: "刪除白名單失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "刪除白名單失敗" });
     }
   },
 );
@@ -354,7 +355,7 @@ router.get("/orders", async (req: Request, res: Response): Promise<void> => {
     });
   } catch (err) {
     console.error("Get orders error:", err);
-    res.status(500).json({ error: "取得訂單失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得訂單失敗" });
   }
 });
 
@@ -384,7 +385,7 @@ router.put(
       if (notes !== undefined) updateData.notes = notes;
 
       const set = patchSet(updateData, ORDER_PATCH_COLS, 2);
-      if (!set) throw new Error("更新訂單:沒有任何欄位");
+      if (!set) throw new EmptyPatchError("更新訂單:沒有任何欄位");
       const data = await db.one(
         `UPDATE orders SET ${set.sql} WHERE order_id = $1 RETURNING *`,
         [id, ...set.values],
@@ -392,7 +393,7 @@ router.put(
       res.json(data);
     } catch (err) {
       console.error("Update order error:", err);
-      res.status(500).json({ error: "更新訂單失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新訂單失敗" });
     }
   },
 );
@@ -455,7 +456,7 @@ router.get(
       res.json(result);
     } catch (err) {
       console.error("Get price visibility error:", err);
-      res.status(500).json({ error: "取得售價可見性失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "取得售價可見性失敗" });
     }
   },
 );
@@ -488,7 +489,7 @@ router.put(
       res.json({ success: true });
     } catch (err) {
       console.error("Update price visibility error:", err);
-      res.status(500).json({ error: "更新售價可見性失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "更新售價可見性失敗" });
     }
   },
 );
@@ -515,7 +516,7 @@ router.put(
       res.json({ success: true });
     } catch (err) {
       console.error("Batch update price visibility error:", err);
-      res.status(500).json({ error: "批次更新售價可見性失敗" });
+      res.status(dbErrorStatus(err)).json({ error: "批次更新售價可見性失敗" });
     }
   },
 );
@@ -621,7 +622,7 @@ router.get("/stats", async (req: Request, res: Response): Promise<void> => {
     });
   } catch (err) {
     console.error("Get stats error:", err);
-    res.status(500).json({ error: "取得統計失敗" });
+    res.status(dbErrorStatus(err)).json({ error: "取得統計失敗" });
   }
 });
 
