@@ -11,6 +11,7 @@
 #   public.dump.sha256
 #   manifest.tsv          每表列數 + 內容指紋、序列值、序列欄位 max、結構物件數(sql/manifest.sql;**與 pg_dump 同一個快照**)
 #   storage-objects.tsv   storage.objects 清單(bucket、name、size、mimetype、eTag、時間;給檔案儲存組;同一快照)
+#   storage-buckets.tsv   storage.buckets 的 id / public(storage/fetch.sh 據此判斷能不能用公開網址下載)
 #   source-info.txt       版本 / collation / 角色設定 / 擁有者與授權者 / extension / bucket 統計(只有 catalog)
 #   toc.list              pg_restore -l(物件清單)
 #   export.log、timings.tsv
@@ -73,6 +74,7 @@ t2=$(date +%s.%N)
 psql -X -q -v ON_ERROR_STOP=1 "$PGSRC" >/dev/null <<SQL
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET TRANSACTION SNAPSHOT '"'"'$SNAP'"'"';
+\\copy (SELECT id, public FROM storage.buckets ORDER BY id) TO '"'"'/out/storage-buckets.tsv'"'"' WITH (FORMAT csv, DELIMITER E'"'"'\\t'"'"', HEADER)
 \\copy (SELECT bucket_id, name, (metadata->>'"'"'size'"'"')::bigint AS size, metadata->>'"'"'mimetype'"'"' AS mimetype, metadata->>'"'"'eTag'"'"' AS etag, created_at, updated_at FROM storage.objects ORDER BY bucket_id, name) TO '"'"'/out/storage-objects.tsv'"'"' WITH (FORMAT csv, DELIMITER E'"'"'\\t'"'"', HEADER)
 COMMIT;
 SQL
