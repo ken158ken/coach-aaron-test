@@ -20,6 +20,11 @@
  *   - Range:單一範圍 `bytes=a-b` / `a-` / `-n` → 206;無法滿足 → 416;多重範圍 → 忽略、回整檔 200(RFC 9110 允許);
  *     If-Range 不符 → 整檔。
  *   - 只接受 GET / HEAD(其他 405)。
+ *   - 縮圖變體(2026-12-11,PageSpeed「適當調整圖片大小」):`?w=<寬>`,寬度只接受 RESIZE_WIDTHS 白名單
+ *     (其他值 → 忽略參數、回原檔,避免被任意寬度打爆 CPU / 快取)。只處理 webp / jpg / jpeg / png;
+ *     輸出一律 WebP(不放大;原圖比要求的窄 → 回原檔)。結果放程序內 LRU(上限 RESIZE_CACHE_BYTES),
+ *     鍵含原檔 size + mtime(檔案換了自然失效)。Cache-Control 與原檔相同規則,另加 `Vary: Accept` 不需要
+ *     (WebP 現代瀏覽器全支援,不做內容協商)。Range / 條件請求照常(ETag 另含寬度)。
  *
  * @module storage/mediaHttp
  */
@@ -35,6 +40,43 @@ export const CACHE_REUSED_NAME = "public, max-age=300";
 export const CACHE_NOT_FOUND = "public, max-age=60";
 
 type Next = (err?: unknown) => void;
+
+/** `?w=` 允許的寬度(前端 srcset 只會產生這幾個) */
+export const RESIZE_WIDTHS: readonly number[] = [320, 480, 640, 960, 1280];
+const RESIZABLE = new Set(["image/webp", "image/jpeg", "image/png"]);
+const RESIZE_CACHE_BYTES = 64 * 1024 * 1024;
+const resizeCache = new Map<string, Buffer>();
+let resizeCacheBytes = 0;
+function cacheGet(key: string): Buffer | undefined {
+  const v = resizeCache.get(key);
+  if (v) { resizeCache.delete(key); resizeCache.set(key, v); } // LRU:最近使用移到尾端
+  return v;
+}
+function cachePut(key: string, buf: Buffer): void {
+  if (buf.length > RESIZE_CACHE_BYTES / 8) return;
+  resizeCache.set(key, buf);
+  resizeCacheBytes += buf.length;
+  while (resizeCacheBytes > RESIZE_CACHE_BYTES) {
+    const [k, v] = resizeCache.entries().next().value as [string, Buffer];
+    resizeCache.delete(k);
+    resizeCacheBytes -= v.length;
+  }
+}
+/** 只給測試:清快取 */
+export function _clearResizeCache(): void { resizeCache.clear(); resizeCacheBytes = 0; }
+
+/** 讀整檔 → sharp 縮到 width(不放大)→ WebP;原圖不比 width 寬 → null(呼叫端回原檔) */
+async function resizeToWebp(bucket: string, objectPath: string, width: number): Promise<Buffer | null> {
+  const { stream } = await openRead(bucket, objectPath);
+  const chunks: Buffer[] = [];
+  for await (const c of stream) chunks.push(c as Buffer);
+  const input = Buffer.concat(chunks);
+  const { default: sharp } = await import("sharp");
+  const img = sharp(input, { failOn: "error", limitInputPixels: 40_000_000 });
+  const meta = await img.metadata();
+  if (!meta.width || meta.width <= width) return null;
+  return img.rotate().resize({ width, withoutEnlargement: true }).webp({ quality: 78 }).toBuffer();
+}
 
 function baseHeaders(res: ServerResponse): void {
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -159,6 +201,42 @@ export function createMediaHandler(opts: MediaHandlerOptions = {}) {
       logError(e, req.url || "");
       sendText(res, 500, "Internal Server Error", "no-store", head);
       return;
+    }
+
+    // 縮圖變體(?w=):只有白名單寬度 + 可縮的格式才處理;縮不了(原圖較窄)→ 照常回原檔
+    const wParam = Number(parsed.query.get("w"));
+    if (RESIZE_WIDTHS.includes(wParam) && RESIZABLE.has(mime)) {
+      const key = `${parsed.bucket}/${parsed.path}|${size}|${mtime.getTime()}|${wParam}`;
+      let buf: Buffer | null | undefined = cacheGet(key);
+      if (!buf) {
+        try {
+          buf = await resizeToWebp(parsed.bucket, parsed.path, wParam);
+        } catch (e) {
+          if (isMediaError(e)) return notFound(res, head);
+          logError(e, req.url || "");
+          buf = null; // 壞圖 / sharp 失敗 → 回原檔,不要讓整張圖消失
+        }
+        if (buf) cachePut(key, buf);
+      }
+      if (buf) {
+        const vEtag = `W/"${size.toString(16)}-${Math.floor(mtime.getTime()).toString(16)}-w${wParam}"`;
+        baseHeaders(res);
+        res.setHeader("Content-Type", "image/webp");
+        res.setHeader("Cache-Control", cacheControlFor(parsed.bucket, parsed.query));
+        res.setHeader("ETag", vEtag);
+        res.setHeader("Last-Modified", new Date(Math.floor(mtime.getTime() / 1000) * 1000).toUTCString());
+        const inmV = req.headers["if-none-match"];
+        if (typeof inmV === "string" && etagMatches(inmV, vEtag)) {
+          res.statusCode = 304;
+          res.removeHeader("Content-Type");
+          res.end();
+          return;
+        }
+        res.statusCode = 200;
+        res.setHeader("Content-Length", String(buf.length));
+        res.end(head ? undefined : buf);
+        return;
+      }
     }
 
     const etag = etagOf(size, mtime);

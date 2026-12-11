@@ -15,7 +15,8 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..",
 process.env.MEDIA_ROOT = ROOT;
 process.env.SITE_URL = "https://aaron-coach.example.test";
 
-const { createMediaHandler, parseRange } = await import("../mediaHttp.js");
+const { createMediaHandler, parseRange, _clearResizeCache } = await import("../mediaHttp.js");
+const { default: sharp } = await import("sharp");
 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAIAAADZSiLoAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWOIVF8JQQxYWACZ7QpybHnIYwAAAABJRU5ErkJggg==", "base64");
 const HTML = Buffer.from("<html><body><script>alert(document.cookie)</script></body></html>");
@@ -38,6 +39,8 @@ before(async () => {
   put("public/chat-images/c/1.png", PNG);
   put("public/thumbnails/7.webp", PNG);
   put("public/lp-images/1/big.webp", Buffer.alloc(1000, 7));
+  // 縮圖變體用:真的 1600×900 JPEG(副檔名 .jpg)
+  put("public/article-images/9/wide.jpg", await sharp({ create: { width: 1600, height: 900, channels: 3, background: "#884422" } }).jpeg().toBuffer());
   put("private/feedback-images/t/secret.png", PNG);
   put("secret-outside.png", PNG);
   fs.symlinkSync(path.join(ROOT, "secret-outside.png"), path.join(ROOT, "public/course-images/12/link.png"));
@@ -213,4 +216,45 @@ test("條件請求:If-None-Match / If-Modified-Since → 304;HEAD 只有標頭;�
     assert.equal(r.headers.allow, "GET, HEAD");
   }
   assert.ok(fs.existsSync(path.join(ROOT, "public/course-images/12/cover_1.webp")), "DELETE 不能刪檔");
+});
+
+test("縮圖變體 ?w=:白名單寬度 → WebP 縮圖;非白名單 / 原圖較窄 / 壞圖 → 原檔;快取與 304", async () => {
+  _clearResizeCache();
+  const r = await raw("GET", "/media/article-images/9/wide.jpg?w=480");
+  assert.equal(r.status, 200);
+  assert.equal(r.headers["content-type"], "image/webp");
+  assert.equal(r.headers["x-content-type-options"], "nosniff");
+  assert.match(r.headers["content-security-policy"], /sandbox/);
+  assert.match(r.headers["cache-control"], /immutable/);
+  const meta = await sharp(r.body).metadata();
+  assert.equal(meta.format, "webp");
+  assert.equal(meta.width, 480);
+  assert.equal(meta.height, 270);
+  // 第二次走快取,內容相同
+  const r2 = await raw("GET", "/media/article-images/9/wide.jpg?w=480");
+  assert.deepEqual(r2.body, r.body);
+  // ETag 帶寬度、304
+  assert.match(r.headers.etag, /-w480"$/);
+  const c = await raw("GET", "/media/article-images/9/wide.jpg?w=480", { "If-None-Match": r.headers.etag });
+  assert.equal(c.status, 304);
+  // 非白名單寬度 → 忽略參數、回原檔(JPEG)
+  const odd = await raw("GET", "/media/article-images/9/wide.jpg?w=333");
+  assert.equal(odd.headers["content-type"], "image/jpeg");
+  // 原圖(3×3)比要求窄 → 原檔
+  const small = await raw("GET", "/media/course-images/12/cover_1.webp?w=320");
+  assert.equal(small.status, 200);
+  assert.deepEqual(small.body, PNG);
+  // 壞圖(lp-images/1/big.webp 是 1000 個 0x07)→ 回原檔,不 500
+  const bad = await raw("GET", "/media/lp-images/1/big.webp?w=320");
+  assert.equal(bad.status, 200);
+  assert.equal(bad.body.length, 1000);
+  // 安全規則不變:私有 bucket / 穿越 / 白名單外副檔名照樣 404
+  assert.equal((await raw("GET", "/media/feedback-images/t/secret.png?w=320")).status, 404);
+  assert.equal((await raw("GET", "/media/course-images/12/logo.svg?w=320")).status, 404);
+  assert.equal((await raw("GET", "/media/course-images/12/link.png?w=320")).status, 404);
+  // HEAD
+  const h = await raw("HEAD", "/media/article-images/9/wide.jpg?w=320");
+  assert.equal(h.status, 200);
+  assert.equal(h.body.length, 0);
+  assert.equal(h.headers["content-type"], "image/webp");
 });

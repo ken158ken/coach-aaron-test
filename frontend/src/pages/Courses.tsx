@@ -17,6 +17,7 @@ import { useLocalize } from "@/hooks";
 import { getInitialData } from "@/ssr/initialData";
 import { dataKeys } from "@/ssr/routeData";
 import type { Course } from "@/types";
+import { mediaSrcSet } from "@/lib/imageUrl";
 
 /**
  * Courses - 課程列表頁面
@@ -216,6 +217,8 @@ const Courses: React.FC = () => {
                       <div className="aspect-16/10 overflow-hidden">
                         <img
                           src={course.course_thumbnail_url}
+                          srcSet={mediaSrcSet(course.course_thumbnail_url)}
+                          sizes="(min-width: 1024px) 33vw, (min-width: 640px) 50vw, 100vw"
                           alt={loc(course as unknown as Record<string, unknown>, "course_title")}
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                         />

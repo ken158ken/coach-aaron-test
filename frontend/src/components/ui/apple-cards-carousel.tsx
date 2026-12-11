@@ -22,6 +22,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useLanguage } from "@/context/LanguageContext";
+import { mediaSrcSet } from "@/lib/imageUrl";
 
 // ─── 型別 ─────────────────────────────────────────────────────
 
@@ -63,6 +64,8 @@ const CardImage: React.FC<{ card: CarouselCard; index: number }> = ({ card, inde
     {card.src ? (
       <img
         src={card.src}
+        srcSet={mediaSrcSet(card.src)}
+        sizes="(min-width: 640px) 288px, 224px"
         alt={card.title}
         draggable={false}
         loading="lazy"

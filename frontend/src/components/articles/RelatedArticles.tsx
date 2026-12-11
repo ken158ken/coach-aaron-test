@@ -26,6 +26,7 @@ import { articleService } from "@/services/content/article.service";
 import { useLanguage } from "@/context/LanguageContext";
 import { useLocalize } from "@/hooks/useLocalize";
 import type { Article } from "@/types";
+import { mediaSrcSet } from "@/lib/imageUrl";
 
 /** 逗號分隔關鍵字 → 去空白小寫陣列 */
 function parseKeywords(raw?: string | null): string[] {
@@ -96,6 +97,8 @@ export const ArticleCard: React.FC<ArticleCardProps> = ({
           <div className="aspect-16/10 overflow-hidden">
             <img
               src={article.article_thumbnail_url}
+              srcSet={mediaSrcSet(article.article_thumbnail_url)}
+              sizes="(min-width: 1024px) 33vw, (min-width: 640px) 50vw, 100vw"
               alt={title}
               loading="lazy"
               className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"

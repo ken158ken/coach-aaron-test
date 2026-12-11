@@ -21,6 +21,7 @@ import { RelatedArticles } from "@/components/articles/RelatedArticles";
 import { getInitialData } from "@/ssr/initialData";
 import { dataKeys } from "@/ssr/routeData";
 import type { Article, ArticleComment, ArticleRating, Course } from "@/types";
+import { mediaSrcSet } from "@/lib/imageUrl";
 
 const ArticleDetail: React.FC = () => {
   const { slug } = useParams<{ slug: string }>();
@@ -527,6 +528,8 @@ const ArticleDetail: React.FC = () => {
                   {(relatedCourse.course_thumbnail_url || relatedCourse.thumbnail) && (
                     <img
                       src={relatedCourse.course_thumbnail_url || relatedCourse.thumbnail}
+                      srcSet={mediaSrcSet(relatedCourse.course_thumbnail_url || relatedCourse.thumbnail)}
+                      sizes="(min-width: 640px) 192px, 100vw"
                       alt={loc(
                         relatedCourse as unknown as Record<string, unknown>,
                         "course_title",
