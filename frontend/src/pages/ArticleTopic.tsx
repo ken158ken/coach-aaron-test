@@ -18,7 +18,7 @@
  *   ● 0 篇文章 → noIndex（避免大量空殼分類頁被收錄成薄內容）。
  */
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { articleService } from "@/services/content/article.service";
 import { PageHeader, Loading } from "@/components/ui";
@@ -55,6 +55,15 @@ const ArticleTopic: React.FC = () => {
 
   const [articles, setArticles] = useState<Article[]>(ssrArticles);
   const [loading, setLoading] = useState(ssrArticles.length === 0);
+  /**
+   * 這個 分類 已經有資料（SSR 預抓或先前成功載入）。
+   * 之後的重抓若「暫時失敗」（網路、限流、以及 Googlebot 算繪時被 robots.txt
+   * 擋掉 /api/）一律保留現有內容，不可切成錯誤頁 —— 錯誤頁會輸出 noindex，
+   * 2026-12 Search Console 有 22 頁就是這樣被排除（URL 檢查：遭到 noindex 標記排除）。
+   */
+  const loadedCategoryRef = useRef<string | null>(
+    ssrArticles.length > 0 && category ? category : null,
+  );
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -62,14 +71,15 @@ const ArticleTopic: React.FC = () => {
     let cancelled = false;
     const run = async () => {
       try {
-        setLoading(true);
+        if (loadedCategoryRef.current !== category) setLoading(true);
         setError("");
         const res = await articleService.getAll({ category, limit: 50 });
         if (cancelled) return;
         setArticles(Array.isArray(res?.articles) ? res.articles : []);
+        loadedCategoryRef.current = category;
       } catch (err) {
         console.error("Failed to fetch topic articles:", err);
-        if (!cancelled) {
+        if (!cancelled && loadedCategoryRef.current !== category) {
           setArticles([]);
           setError(t.articlesExtra.loadFailed);
         }

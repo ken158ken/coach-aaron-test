@@ -28,8 +28,11 @@ Disallow: /notes
 # 內容是空的 <div id="root">，被收錄只會是薄頁面；已另有 X-Robots-Tag: noindex）
 Disallow: /app-shell.html
 
-# API 端點
-Disallow: /api/
+# API 端點：刻意「不」Disallow。
+# Googlebot 會執行 JS 算繪頁面，算繪時要抓公開的 GET /api/*（文章、課程…）；
+# 被 robots.txt 擋掉的話，頁面 hydrate 後重抓失敗 → 舊版會切成錯誤頁並輸出 noindex
+# （2026-12 Search Console 22 頁「遭到 noindex 標記排除」的根因）。
+# API 回應一律帶 X-Robots-Tag: noindex（backend/index.ts），不會被收錄。
 
 
 # ─────────────────────────────────────────────────────────────
@@ -82,6 +85,5 @@ Disallow: /chat
 Disallow: /coach
 Disallow: /notes
 Disallow: /app-shell.html
-Disallow: /api/
 
 Sitemap: http://localhost:5173/sitemap.xml

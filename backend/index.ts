@@ -100,6 +100,10 @@ app.use((_req, res, next) => {
     "Permissions-Policy",
     "geolocation=(), microphone=(), camera=(), payment=()",
   );
+  // API 是 JSON，不該被收錄成搜尋結果；但 robots.txt 不能再 Disallow /api/
+  // （Googlebot 算繪頁面時要能抓公開 API，否則頁面 hydrate 後拿不到資料，
+  //  2026-12 Search Console 22 頁因此被判 noindex）→ 改用標頭排除收錄。
+  res.setHeader("X-Robots-Tag", "noindex");
   // 這是 API 伺服器（前端由 Vercel 靜態 + SSR 提供），HSTS 交給 Vercel；
   // 此處只補 API 回應該有的保護標頭
   next();

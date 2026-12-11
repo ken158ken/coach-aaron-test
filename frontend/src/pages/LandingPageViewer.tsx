@@ -5,7 +5,7 @@
  * 依 lp_templates.jsx_component_key 動態選擇對應的 React 渲染元件。
  */
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { landingService } from "../services/site/landing.service";
 import type { LpPublicProject, LpResolvedField } from "../services/site/landing.service";
@@ -85,6 +85,14 @@ const LandingPageViewer: React.FC = () => {
   const [resolvedFields, setResolvedFields] = useState<LpResolvedField[]>(ssrPayload?.resolvedFields ?? []);
   const [status, setStatus]               = useState<"loading" | "ok" | "not_found" | "error">(ssrProject ? "ok" : "loading");
 
+  /**
+   * 這個 slug 已經有資料（SSR 預抓或先前成功載入）。
+   * 之後的重抓若「暫時失敗」（網路、限流、以及 Googlebot 算繪時被 robots.txt
+   * 擋掉 /api/）一律保留現有內容，不可切成錯誤頁 —— 錯誤頁會輸出 noindex，
+   * 2026-12 Search Console 有 22 頁就是這樣被排除（URL 檢查：遭到 noindex 標記排除）。
+   */
+  const loadedSlugRef = useRef<string | null>(ssrProject && slug ? slug : null);
+
   useEffect(() => {
     if (!slug) { setStatus("not_found"); return; }
     let cancelled = false;
@@ -95,9 +103,11 @@ const LandingPageViewer: React.FC = () => {
         setProject(res.project);
         setResolvedFields(res.resolvedFields ?? []);
         setStatus("ok");
+        loadedSlugRef.current = slug;
       } catch (err: unknown) {
         if (cancelled) return;
         const httpStatus = (err as { response?: { status?: number } })?.response?.status;
+        if (httpStatus !== 404 && loadedSlugRef.current === slug) return; // 暫時失敗：保留已有內容
         setStatus(httpStatus === 404 ? "not_found" : "error");
         if (httpStatus !== 404) console.error("[LandingPageViewer] 載入失敗", err);
       }

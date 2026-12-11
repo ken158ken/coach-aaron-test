@@ -39,6 +39,13 @@ const CourseDetail: React.FC = () => {
   const [loading, setLoading] = useState(!ssrCourse);
   /** 首次 fetch 已有 SSR 資料 → 不切回 loading，避免水合後閃骨架 */
   const skipFirstLoadingRef = useRef(Boolean(ssrCourse));
+  /**
+   * 這個 課程 id 已經有資料（SSR 預抓或先前成功載入）。
+   * 之後的重抓若「暫時失敗」（網路、限流、以及 Googlebot 算繪時被 robots.txt
+   * 擋掉 /api/）一律保留現有內容，不可切成錯誤頁 —— 錯誤頁會輸出 noindex，
+   * 2026-12 Search Console 有 22 頁就是這樣被排除（URL 檢查：遭到 noindex 標記排除）。
+   */
+  const loadedIdRef = useRef<string | null>(ssrCourse && id ? id : null);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -68,6 +75,7 @@ const CourseDetail: React.FC = () => {
       const data = await courseService.getById(Number(id));
       if (data) {
         setCourse(data);
+        loadedIdRef.current = id;
         try {
           const reviewsData = await courseService.getReviews(Number(id));
           setReviews(reviewsData || []);
@@ -91,7 +99,7 @@ const CourseDetail: React.FC = () => {
       }
     } catch (err) {
       console.error("Failed to fetch course:", err);
-      setError(t.common.error);
+      if (loadedIdRef.current !== id) setError(t.common.error);
     } finally {
       setLoading(false);
       skipFirstLoadingRef.current = false;

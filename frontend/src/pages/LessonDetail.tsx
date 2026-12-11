@@ -36,6 +36,13 @@ const LessonDetail: React.FC = () => {
   const [loading, setLoading] = useState(!ssrLesson);
   /** 首次 fetch 已有 SSR 資料 → 不切回 loading，避免水合後閃骨架 */
   const skipFirstLoadingRef = useRef(Boolean(ssrLesson));
+  /**
+   * 這個 影片 id 已經有資料（SSR 預抓或先前成功載入）。
+   * 之後的重抓若「暫時失敗」（網路、限流、以及 Googlebot 算繪時被 robots.txt
+   * 擋掉 /api/）一律保留現有內容，不可切成錯誤頁 —— 錯誤頁會輸出 noindex，
+   * 2026-12 Search Console 有 22 頁就是這樣被排除（URL 檢查：遭到 noindex 標記排除）。
+   */
+  const loadedIdRef = useRef<string | null>(ssrLesson && id ? id : null);
   const [error, setError] = useState("");
   const [currentTime, setCurrentTime] = useState(0);
 
@@ -54,9 +61,10 @@ const LessonDetail: React.FC = () => {
         const data = await lessonService.getById(id);
         if (!alive) return;
         setLesson(data);
+        loadedIdRef.current = id;
       } catch (err) {
         console.error("Failed to fetch lesson:", err);
-        if (alive) setError(t.common.error);
+        if (alive && loadedIdRef.current !== id) setError(t.common.error);
       } finally {
         if (alive) setLoading(false);
         skipFirstLoadingRef.current = false;
