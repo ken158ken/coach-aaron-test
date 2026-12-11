@@ -40,6 +40,16 @@ html = html.replace(
   },
 );
 
+// 順便拿掉模板裡的說明註解(index.html 有約 4 KB 給維護者看的註解,原本隨每一頁 HTML 送出)。
+// 保留 SSR 佔位符 <!--ssr-head--> / <!--ssr-outlet-->(之後 sed 與 api/ssr.js 要靠它們)。
+const beforeStrip = html.length;
+html = html.replace(/<!--(?!ssr-head-->|ssr-outlet-->)[\s\S]*?-->/g, "");
+console.log(`inline-css: stripped ${beforeStrip - html.length} bytes of HTML comments`);
+if (!html.includes("<!--ssr-head-->") || !html.includes("<!--ssr-outlet-->")) {
+  console.error("inline-css: ❌ SSR 佔位符不見了");
+  process.exit(1);
+}
+
 writeFileSync(htmlPath, html);
 console.log(`inline-css: ${inlined} stylesheet(s) inlined, ${bytes} bytes → ${htmlPath}`);
 if (inlined === 0) {
