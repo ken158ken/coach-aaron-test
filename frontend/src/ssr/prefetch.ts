@@ -64,6 +64,30 @@ async function fetchOne(
   }
 }
 
+/**
+ * 從清單項目刪掉指定欄位。清單可能是陣列本身，或 `{ courses: [...] }` 這類
+ * 包一層的物件（只處理第一層的陣列值）；其他形狀原樣回傳。
+ */
+export function omitListFields(value: unknown, fields: readonly string[]): unknown {
+  const strip = (item: unknown) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(item as Record<string, unknown>)) {
+      if (!fields.includes(k)) out[k] = v;
+    }
+    return out;
+  };
+  if (Array.isArray(value)) return value.map(strip);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = Array.isArray(v) ? v.map(strip) : v;
+    }
+    return out;
+  }
+  return value;
+}
+
 /** 總預算保護：超過 budgetMs 就放棄剩餘結果 */
 function withBudget<T>(promise: Promise<T>, budgetMs: number, fallback: T): Promise<T> {
   return new Promise<T>((resolve) => {
@@ -105,6 +129,7 @@ export async function prefetchRouteData(
       specs.map(async (spec) => ({
         key: spec.key,
         primary: spec.primary === true,
+        omitFields: spec.omitFields,
         // spec 可自帶較短逾時（例如首頁的次要區塊），避免拖長整頁 TTFB
         outcome: await fetchOne(
           `${apiBase}${spec.path}`,
@@ -120,9 +145,11 @@ export async function prefetchRouteData(
     let primaryOk = false;
     for (const item of settled) {
       if (item.status !== "fulfilled") continue;
-      const { key, primary, outcome } = item.value;
+      const { key, primary, outcome, omitFields } = item.value;
       if (outcome.kind === "ok") {
-        result[key] = outcome.value;
+        result[key] = omitFields?.length
+          ? omitListFields(outcome.value, omitFields)
+          : outcome.value;
         if (primary) primaryOk = true;
       } else if (outcome.kind === "notFound" && primary) {
         // 只有「主實體」的 404 才算整頁不存在；列表類次要資料 404 不算

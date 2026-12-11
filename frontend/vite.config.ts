@@ -151,141 +151,44 @@ export default defineConfig(({ command, isSsrBuild }) => {
             },
             output: {
               /**
-               * 依套件用途分組。
+               * 分組（2026-12-11 改寫：manualChunks → codeSplitting.groups，只留首屏共用的三組）
                *
-               * ⚠️ 只能存在於「客戶端」分支：SSR 分支使用 `inlineDynamicImports: true`
-               *    （api/ssr.js 需要單一 _ssr_bundle.cjs，見 REPORTS/VERCEL_SSR_SIZE_FIX_*），
-               *    而 manualChunks 與 inlineDynamicImports 互斥，同時設定會直接建置失敗。
-               *    現有的 isSsrBuild 三元分岔天然隔離了兩者，請維持這個結構。
+               * ⚠️ 只能存在於「客戶端」分支：SSR 分支使用 `inlineDynamicImports: true`，
+               *    兩者互斥。現有的 isSsrBuild 三元分岔天然隔離了兩者，請維持這個結構。
                *
-               * React.lazy 決定「何時載入」，manualChunks 決定「怎麼分組與快取」。
-               * 兩者要一起做：只切 lazy 不分組，vendor 會被重複打進多個 chunk。
+               * 為什麼不再手動切 vendor-notes / vendor-editor / vendor-avatar / vendor-calendar…：
+               *   Vite 8 改用 Rolldown，`manualChunks` 被轉成 codeSplitting 群組，而群組預設
+               *   `includeDependenciesRecursively: true` —— 被分進某組的模組，連它的相依（包括
+               *   前台也在用的小套件）都一起被拉進那組。結果 main 反過來「靜態」import
+               *   vendor-avatar（1.4 MB）、vendor-notes（1 MB，還帶 222 KB 的 Mantine CSS）、
+               *   vendor-calendar、vendor-editor：每位前台訪客首屏 modulepreload 約 4 MB JS，
+               *   inline-css 又把 vendor-notes 的 CSS 內嵌進每一頁 HTML（每頁 600 KB+ 的主因）。
+               *   PSI 行動版「未使用的 JavaScript 約 1 MB」也是它。
+               *
+               *   改法：後台／編輯器／筆記本／日曆這些只在 React.lazy 頁面用到的套件，交給
+               *   Rolldown 依動態 import 邊界自動切（共用部分它會自己產生 common chunk，
+               *   不會重複打包）；只把「首屏一定會用、版本穩定、值得長期快取」的套件明確分組。
+               *   驗收：建置後 index.html 的 modulepreload / stylesheet 不得出現 BlockNote、
+               *   Mantine、tiptap、FullCalendar、dicebear（scripts/check-initial-chunks.mjs）。
                */
-              manualChunks(id: string) {
-                /*
-                 * Vite 的執行期 helper（虛擬模組，id 開頭是 \0，不含
-                 * node_modules）—— 必須明確釘在共用 chunk。
-                 *
-                 * ⚠️ 這條看似多餘，其實是踩過的坑：不釘的話它由 rollup 的
-                 *    預設分組決定落點，而落點會隨「有幾個 manual chunk」浮動。
-                 *    加入 vendor-notes 之後，`preload-helper` 就被丟進
-                 *    vendor-notes —— 而 main 需要這顆 helper，於是 main 變成
-                 *    **靜態** import vendor-notes，index.html 直接 preload 了
-                 *    整包 BlockNote（500 KB）給每一位前台訪客，連帶把
-                 *    vendor-editor 也拖成首屏 preload。釘死在 vendor-misc
-                 *    （本來就是 preload 的共用 chunk）才不會再飄。
-                 */
-                if (id.includes("vite/preload-helper") ||
-                    id.includes("vite/modulepreload-polyfill"))
-                  return "vendor-misc";
-
-                if (!id.includes("node_modules")) return;
-
-                // React 核心：版本最穩定，快取命中率最高
-                if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id))
-                  return "vendor-react";
-                if (id.includes("react-router") || id.includes("@remix-run"))
-                  return "vendor-router";
-
-                /*
-                 * 客戶筆記本編輯器（BlockNote + Mantine）：只有 /admin/notes
-                 * 與 /notes 用得到，約 1 MB，由 PageEditor 的 React.lazy
-                 * 動態載入 → 純 async chunk，前台訪客不會下載。
-                 *
-                 * ⚠️ 這條**必須排在下面 `@tiptap` 那條之前**：
-                 *    @blocknote/core 依賴 @tiptap/core ^3.29，npm 有可能把它
-                 *    巢狀裝在 `node_modules/@blocknote/core/node_modules/@tiptap/…`
-                 *    ——那種模組 id 同時含 "@blocknote" 與 "@tiptap"。順序反過來
-                 *    的話整包 BlockNote 會被吸進 vendor-editor（後台富文本用的
-                 *    chunk），把它從 ~660 KB 撐成 1.6 MB，而且會被 AdminCourses /
-                 *    ArticleEditor 這些頁面一起拉下來。
-                 *
-                 * ⚠️ @mantine/* 也要一起切：`@blocknote/mantine` 把 Mantine 列為
-                 *    peerDependency（模組 id 不含 "@blocknote"），漏掉的話約
-                 *    400 KB 會掉進 vendor-misc —— 那是 index.html 直接 preload
-                 *    的共用 chunk。全站只有 BlockNote 依賴 Mantine
-                 *    （`npm ls @mantine/core` 可驗）。
-                 *
-                 * ⚠️ 下面那串「間接相依」同理，而且是實測抓出來的：只切兩個
-                 *    scope 的話，emoji-mart 的表情資料（約 500 KB！）等
-                 *    傳遞相依會落進 vendor-misc，等於每位前台訪客都下載一份
-                 *    emoji 資料庫。名單全部用 `npm ls <pkg>` 驗過「只有
-                 *    @blocknote/* 或 @mantine/* 依賴它」——
-                 *    刻意排除 use-sync-external-store / fast-equals /
-                 *    orderedmap / w3c-keyname 等，那些 @tiptap 也在用，
-                 *    移走會把後台富文本編輯器的相依也一起拖進來。
-                 *    日後升級 BlockNote 若又長出新的傳遞相依，用
-                 *    `vite.config` 同款分析（比對 vendor-misc 大小）再補。
-                 */
-                if (
-                  id.includes("@blocknote") ||
-                  id.includes("@mantine") ||
-                  /[\\/]node_modules[\\/](@emoji-mart[\\/]data|emoji-mart|lib0|fast-deep-equal|tabbable|clsx|@floating-ui[\\/]react|@floating-ui[\\/]react-dom|react-remove-scroll|react-remove-scroll-bar|react-style-singleton|use-sidecar|use-callback-ref|get-nonce|detect-node-es|react-number-format|react-textarea-autosize|use-latest|use-composed-ref|use-isomorphic-layout-effect)[\\/]/.test(
-                    id,
-                  )
-                )
-                  return "vendor-notes";
-
-                // 富文本編輯器：純後台，必須與前台隔離
-                if (
-                  id.includes("@tiptap") ||
-                  id.includes("prosemirror") ||
-                  id.includes("lowlight") ||
-                  id.includes("highlight.js") ||
-                  id.includes("linkifyjs")
-                )
-                  return "vendor-editor";
-
-                // 頭像產生器：只有 AvatarPicker（MemberCenter）用得到
-                if (
-                  id.includes("@dicebear") ||
-                  id.includes("boring-avatars") ||
-                  id.includes("react-easy-crop")
-                )
-                  return "vendor-avatar";
-
-                // 日期處理
-                if (id.includes("react-day-picker") || id.includes("date-fns"))
-                  return "vendor-date";
-
-                // 動畫：首屏會用，但體積大，獨立以利長期快取
-                if (id.includes("framer-motion") || id.includes("motion-dom"))
-                  return "vendor-motion";
-                if (id.includes("gsap")) return "vendor-gsap";
-
-                // 圖示
-                if (id.includes("react-icons")) return "vendor-icons";
-
-                /*
-                 * 新手教學引導（driver.js）：只有使用者在後台／會員頁按下「?」
-                 * 才會被 `tours/useTour.ts` 動態 import 進來。
-                 * 不獨立成一塊的話會落進 vendor-misc —— 而 vendor-misc 是
-                 * index.html 直接 preload 的共用 chunk，等於讓每位前台訪客都
-                 * 下載一份用不到的導覽引擎。切開後它就是純 async chunk。
-                 */
-                if (/[\\/]node_modules[\\/]driver\.js[\\/]/.test(id))
-                  return "vendor-tour";
-
-                /*
-                 * FullCalendar：只有 /admin/google-calendar 這一頁用得到，
-                 * 但約 250 KB。理由同 driver.js —— 落進 vendor-misc 就等於
-                 * 讓每位前台訪客 preload 一份完全用不到的日曆引擎。
-                 * 切開後只會被 AdminGoogleCalendar 的 async chunk 引用。
-                 *
-                 * ⚠️ preact 也要一起切：`@fullcalendar/core` 內部是用 preact
-                 *    渲染的（`dependencies: { preact }`），它的模組 id 不含
-                 *    "@fullcalendar"，漏掉就會有 ~18 KB 掉進 vendor-misc ——
-                 *    而 vendor-misc 是 index.html 直接 preload 的共用 chunk。
-                 *    全站只有 FullCalendar 依賴 preact（`npm ls preact` 可驗），
-                 *    所以整包歸到這裡是安全的。
-                 */
-                if (
-                  id.includes("@fullcalendar") ||
-                  /[\\/]node_modules[\\/]preact[\\/]/.test(id)
-                )
-                  return "vendor-calendar";
-
-                return "vendor-misc";
+              codeSplitting: {
+                groups: [
+                  {
+                    name: "vendor-react",
+                    test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                    priority: 30,
+                  },
+                  {
+                    name: "vendor-router",
+                    test: /[\\/]node_modules[\\/](react-router|react-router-dom|@remix-run[\\/]router)[\\/]/,
+                    priority: 20,
+                  },
+                  {
+                    name: "vendor-motion",
+                    test: /[\\/]node_modules[\\/](framer-motion|motion-dom|motion-utils)[\\/]/,
+                    priority: 10,
+                  },
+                ],
               },
             },
           },
