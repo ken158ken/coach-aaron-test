@@ -10,11 +10,12 @@ import { motion, useScroll, useSpring, useTransform } from "framer-motion";
 import { articleService } from "@/services/content/article.service";
 import { courseService } from "@/services/content/course.service";
 import { useAuth } from "@/context";
-import { useSafeInput, useRatingInput, renderSafeContent } from "@/hooks";
+import { useSafeInput, useRatingInput, renderSafeContent, useMediaQuery } from "@/hooks";
 import { sanitizeHtml } from "@/utils/sanitizeHtml";
 import { useLocalize } from "@/hooks/useLocalize";
 import { useLanguage } from "@/context/LanguageContext";
 import { Loading } from "@/components/ui";
+import StarRating from "@/components/ui/feedback/StarRating";
 import { SEOHead } from "@/components/seo";
 import { QuickAnswer, KeyPoints, FaqSection } from "@/components/seo/AnswerBlocks";
 import { RelatedArticles } from "@/components/articles/RelatedArticles";
@@ -82,8 +83,14 @@ const ArticleDetail: React.FC = () => {
     offset: ["start center", "end center"],
   });
   const smoothProgress = useSpring(scrollYProgress, { stiffness: 200, damping: 30 });
-  const beamHeight = useTransform(smoothProgress, [0, 1], ["0%", "100%"]);
-  const dotTop = useTransform(smoothProgress, [0, 1], ["0%", "calc(100% - 12px)"]);
+  const beamHeightSmooth = useTransform(smoothProgress, [0, 1], ["0%", "100%"]);
+  const dotTopSmooth = useTransform(smoothProgress, [0, 1], ["0%", "calc(100% - 12px)"]);
+  // 減少動態：不要彈簧追趕的延遲動畫，進度線直接貼著捲動位置（仍保留閱讀進度資訊）
+  const beamHeightRaw = useTransform(scrollYProgress, [0, 1], ["0%", "100%"]);
+  const dotTopRaw = useTransform(scrollYProgress, [0, 1], ["0%", "calc(100% - 12px)"]);
+  const reduceMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
+  const beamHeight = reduceMotion ? beamHeightRaw : beamHeightSmooth;
+  const dotTop = reduceMotion ? dotTopRaw : dotTopSmooth;
 
   const {
     value: commentText,
@@ -571,19 +578,16 @@ const ArticleDetail: React.FC = () => {
                 {/* Rating Stars */}
                 <div className="flex items-center gap-2">
                   <span className="text-white/30 text-xs">{t.article.rateThis}</span>
-                  <div className="flex items-center gap-0.5">
-                    {[1, 2, 3, 4, 5].map((star) => (
-                      <button
-                        key={star}
-                        onClick={() => handleRate(star)}
-                        disabled={!isAuthenticated}
-                        title={!isAuthenticated ? t.article.loginToRate : `${star} ★`}
-                        className={`text-xl transition-colors ${
-                          star <= userRating ? "text-yellow-400" : "text-white/20 hover:text-yellow-400/50"
-                        } ${!isAuthenticated ? "cursor-not-allowed" : "cursor-pointer"}`}
-                      >★</button>
-                    ))}
-                  </div>
+                  {/* DaisyUI rating（radio，可鍵盤操作）；未登入時停用並提示登入 */}
+                  <StarRating
+                    value={userRating}
+                    size="md"
+                    name={`article-rating-${article.article_id}`}
+                    label={t.article.rateThis}
+                    onChange={handleRate}
+                    disabled={!isAuthenticated}
+                    itemTitle={(n) => (!isAuthenticated ? t.article.loginToRate : `${n} ★`)}
+                  />
                   {article.rating_count > 0 && (
                     <span className="text-white/30 text-xs">
                       {article.rating_average.toFixed(1)} ({article.rating_count})

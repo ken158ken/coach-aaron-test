@@ -139,3 +139,24 @@ Phase 4（細節）
 ├── 10. Progress — MemberCenter
 └── 11. Text Generate Effect — section headers
 ```
+
+---
+
+## Phase 2~4 實作狀態（2026-12-11，分支 post-cutover-fx）
+
+共通：CSS 集中在 `src/styles/fx.css`（只動 transform / opacity；`prefers-reduced-motion: reduce` 一律靜態最終狀態；studio / studio-light 兩套配色）。
+截圖：`docs/fx-screenshots-20261211/`（檔名有 MOCKDATA / MOCKAUTH 者是 Playwright 攔 API 塞假資料／假登入，資料庫沒動）。
+
+| # | 項目 | 狀態 | 檔案 / 說明 |
+|---|------|------|------|
+| 1 | Flip Words | ✅ 早已實作，本次補強 | `HeroSection.tsx`：減少動態時不輪播（固定第一詞）、GSAP 進場與滑鼠視差也跳過；修掉換字瞬間行首冒出銀色殘影詞（h1 `background-clip:text` 的 Chrome 繪製問題，銀字改掛在各段 span） |
+| 2 | 認證 Marquee | ✅ 早已實作，本次補強 | `CertificationMarquee.tsx`：動畫改 CSS class、hover 暫停改純 CSS、複本 `aria-hidden`；減少動態時桌機改置中換行、手機改一列手動滑 |
+| 3 | Tracing Beam | ✅ 早已實作，本次補強 | `ArticleDetail.tsx`：減少動態時進度線直接貼捲動位置（無彈簧延遲） |
+| 4 | Moving Border | ✅ | `Contact.tsx` 表單外框；conic 光繞邊（純 CSS rotate） |
+| 5 | Before/After Diff | ⚠️ 元件完成、目前不顯示 | `BeforeAfterSection.tsx`（首頁）：沒有真實學員對比照，`site_content.before_after_items` 沒資料就回傳 null。啟用方式見檔頭註解 |
+| 6 | Direction Aware Hover | ✅ | `Courses.tsx` 課程卡：從游標進入那一側亮金光（data-dir + CSS，不觸發 React re-render） |
+| 7 | Hero Highlight | ✅ | `HeroSection.tsx`：輪播詞改金色漸層字＋底下金色螢光筆底光（畫線後緩慢流動）。原規劃的「理想體態」已不在定稿文案中，改套在輪播關鍵詞 |
+| 8 | Rating | ✅ | `components/ui/feedback/StarRating.tsx`：課程詳情評分摘要（半顆星）、評論列表、文章底部評分（radio，可鍵盤操作）。課程「撰寫評論」的星星輸入維持原樣（有 hover 預覽） |
+| 9 | Swap 主題切換 | ✅ | `components/ui/ThemeSwapIcon.tsx`，Navbar（下拉選單＋手機選單）與 AdminLayout top bar |
+| 10 | Progress | ⚠️ 部分 | `components/ui/feedback/CourseProgress.tsx`（DaisyUI progress，N/M 堂＋%）已套到 `Dashboard.tsx`；MemberCenter 目前沒有任何「完成堂數」資料來源（後端無 lesson 進度表），所以沒有放 |
+| 11 | Text Generate | ✅ | `components/ui/TextGenerate.tsx`：首頁 Credentials 標題、聯絡頁「聯絡方式」標題。SSR／首屏一律純文字，只有從視窗外捲進來才拆字播一次 |

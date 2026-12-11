@@ -17,6 +17,7 @@ import { useLanguage } from "@/context/LanguageContext";
 import { courseService } from "@/services";
 import { sanitizeHtml } from "@/utils/sanitizeHtml";
 import { Loading } from "@/components/ui";
+import StarRating from "@/components/ui/feedback/StarRating";
 import { SEOHead } from "@/components/seo";
 import { QuickAnswer, KeyPoints, FaqSection } from "@/components/seo/AnswerBlocks";
 import { RelatedArticles } from "@/components/articles/RelatedArticles";
@@ -455,11 +456,11 @@ const CourseDetail: React.FC = () => {
                           </div>
                           <span className="text-white/80 text-sm">{review.users?.display_name || t.course.anonymous}</span>
                         </div>
-                        <div className="flex gap-0.5">
-                          {[1, 2, 3, 4, 5].map((star) => (
-                            <span key={star} className={star <= review.rating ? "text-yellow-400 text-sm" : "text-white/20 text-sm"}>★</span>
-                          ))}
-                        </div>
+                        <StarRating
+                          value={review.rating}
+                          size="xs"
+                          label={`${t.course.ratingLabel} ${review.rating} / 5`}
+                        />
                       </div>
                       {review.comment && (
                         <p className="text-white/60 text-sm leading-relaxed">{renderSafeContent(review.comment)}</p>
@@ -518,10 +519,14 @@ const CourseDetail: React.FC = () => {
               {course.ratingAverage !== undefined && course.ratingCount! > 0 && (
                 <div className="mt-8 pt-6 border-t border-white/10 text-center">
                   <div className="text-2xl font-bold text-white mb-1">{course.ratingAverage.toFixed(1)}</div>
-                  <div className="flex justify-center gap-0.5 mb-1">
-                    {[1, 2, 3, 4, 5].map((s) => (
-                      <span key={s} className={s <= Math.round(course.ratingAverage!) ? "text-yellow-400 text-sm" : "text-white/20 text-sm"}>★</span>
-                    ))}
+                  {/* DaisyUI rating 半顆星：4.3 → 4.5 顆，比整數四捨五入更貼近平均 */}
+                  <div className="flex justify-center mb-1">
+                    <StarRating
+                      value={course.ratingAverage}
+                      half
+                      size="md"
+                      label={`${t.course.ratingLabel} ${course.ratingAverage.toFixed(1)} / 5`}
+                    />
                   </div>
                   <div className="text-white/40 text-xs">{course.ratingCount} {t.course.reviews}</div>
                 </div>

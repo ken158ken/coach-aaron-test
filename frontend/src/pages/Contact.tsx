@@ -9,6 +9,7 @@ import React, { useEffect, useState } from "react";
 import { motion } from "framer-motion";
 import { Input, Textarea, PillButton, Toast, PageHeader } from "@/components/ui";
 import { ImagesBadge, type BadgeItem } from "@/components/ui/ImagesBadge";
+import TextGenerate from "@/components/ui/TextGenerate";
 import { SOCIAL_LINKS, COACH_INFO, API_BASE_URL } from "@/constants";
 import { contentService } from "@/services/site/content.service";
 import SEOHead from "@/components/seo/SEOHead";
@@ -315,6 +316,9 @@ const Contact: React.FC = () => {
               <h2 className="text-lg sm:text-xl text-white/90 mb-4 sm:mb-6 font-light">
                 {t.contact.formSection}
               </h2>
+              {/* Moving Border：表單外框有金色光點繞邊（純 CSS transform，見 styles/fx.css） */}
+              <div className="fx-moving-border">
+              <span aria-hidden="true" className="fx-moving-border__ring" />
               <div className="panel-glass rounded-xl p-5 sm:p-6">
               <form onSubmit={handleSubmit} className="space-y-4 sm:space-y-5">
                 <Input
@@ -378,12 +382,15 @@ const Contact: React.FC = () => {
                 </p>
               </form>
               </div>
+              </div>
             </div>
 
             {/* Contact Info & Social */}
             <div data-aos="fade-left" data-aos-delay="200">
               <h2 className="text-lg sm:text-xl text-white/90 mb-4 sm:mb-6 font-light">
-                {t.contact.infoSection}
+                {/* Text Generate：捲進視窗才逐字浮現（一開始就在視窗內則不播；SSR 為純文字）。
+                    手機上這段在表單下方，捲到才會播；桌機首屏就看得到所以維持靜態 */}
+                <TextGenerate text={t.contact.infoSection} />
               </h2>
 
               {/* Info Cards */}

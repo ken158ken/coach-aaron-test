@@ -13,6 +13,7 @@ import {
   TestimonialCarousel,
   CareerCarousel,
   DirectionAwareGallery,
+  BeforeAfterSection,
 } from "@/components/sections";
 import HomePopup from "@/components/sections/HomePopup";
 import SEOHead from "@/components/seo/SEOHead";
@@ -78,6 +79,11 @@ const Home: React.FC = () => {
       <LazySection minHeight="500px">
         <TestimonialCarousel />
       </LazySection>
+
+      {/* 4b. 學員 Before / After 對比（DaisyUI diff）
+             site_content 沒有 before_after_items 時回傳 null、不佔版面
+             （目前沒有真實對比照，不放示意圖） */}
+      <BeforeAfterSection />
 
       {/* 5. Moments — 精彩瞬間相片牆 */}
       <LazySection minHeight="400px">
