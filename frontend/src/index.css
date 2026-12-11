@@ -4,6 +4,7 @@
  */
 
 @import "tailwindcss";
+@import "./styles/fx.css";
 @plugin "daisyui";
 @plugin "@tailwindcss/typography";
 

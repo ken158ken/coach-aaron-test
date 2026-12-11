@@ -20,6 +20,7 @@ import { getDefaultTemplate } from '@/utils/contentTemplates';
 import { getInitialData } from '@/ssr/initialData';
 import { dataKeys } from '@/ssr/routeData';
 import { isCrawler } from '@/utils/crawler';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
 
 /** SSR 預抓的 site_content map（首頁路由才有；server / client 讀到同一份） */
 const readSSRContent = (): Record<string, string> => {
@@ -37,6 +38,12 @@ const parseJsonArray = (raw: string | undefined): string[] | null => {
     return null;
   }
 };
+
+/** 同步讀取「減少動態」偏好（只在 effect 內呼叫，SSR 不會走到） */
+const prefersReducedMotion = (): boolean =>
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 interface HeroSectionProps {
   className?: string;
@@ -86,16 +93,20 @@ const HeroSection: React.FC<HeroSectionProps> = ({ className = '' }) => {
   // mount 後才啟用 initial，換字動畫照舊。
   const [flipMounted, setFlipMounted] = useState(false);
   useEffect(() => setFlipMounted(true), []);
+  // 使用者要求減少動態 → 不輪播，H1 固定第一組詞（SSR 首值 false，與 server 一致）
+  const reduceMotion = useMediaQuery('(prefers-reduced-motion: reduce)');
 
   useEffect(() => {
     // 爬蟲不換字：H1 關鍵詞固定在第一組，渲染器截圖也不會卡在換字中途（utils/crawler.ts）
-    if (words.length <= 1 || isCrawler()) return;
+    if (words.length <= 1 || isCrawler() || reduceMotion) return;
     const timer = setInterval(
       () => setWordIndex((i) => (i + 1) % words.length),
       2500
     );
     return () => clearInterval(timer);
-  }, [words.length]);
+  }, [words.length, reduceMotion]);
+  /** 減少動態模式中途切換時，直接回到第一組詞（不必等 interval） */
+  const shownIndex = reduceMotion ? 0 : wordIndex;
 
   // Spotlight — 滑鼠跟隨聚光燈
   const rawX = useMotionValue(0.5);
@@ -175,7 +186,7 @@ const HeroSection: React.FC<HeroSectionProps> = ({ className = '' }) => {
   // mousemove 才去抓 vendor-gsap chunk**，載入完成前的事件直接忽略。
   // 純裝飾性視差，前幾幀不動無感；完全不動滑鼠的訪客（含手機）不會下載 gsap。
   useEffect(() => {
-    if (!containerRef.current) return;
+    if (!containerRef.current || prefersReducedMotion()) return;
 
     let cancelled = false;
     let gsapRef: Gsap | null = null;
@@ -243,7 +254,8 @@ const HeroSection: React.FC<HeroSectionProps> = ({ className = '' }) => {
   //    盡量貼回原本的節奏（載太久就直接 delay 0，等於淡化成瞬間就位）。
   useEffect(() => {
     // 爬蟲／搜尋渲染器：不跑進場動畫，直接維持 SSR 的最終可見狀態（utils/crawler.ts）
-    if (isCrawler()) return;
+    // 減少動態：同樣維持 SSR 的最終可見狀態，不跑淡入位移
+    if (isCrawler() || prefersReducedMotion()) return;
     let cancelled = false;
     let ctx: GsapContext | null = null;
     const startedAt =
@@ -334,7 +346,7 @@ const HeroSection: React.FC<HeroSectionProps> = ({ className = '' }) => {
         {/* Title */}
         <h1
           ref={titleRef}
-          className="silver-heading font-display text-4xl sm:text-5xl md:text-6xl lg:text-7xl font-black mb-4 sm:mb-6 leading-tight tracking-[4px] sm:tracking-[6px] uppercase will-change-transform"
+          className="fx-hero-title font-display text-4xl sm:text-5xl md:text-6xl lg:text-7xl font-black mb-4 sm:mb-6 leading-tight tracking-[4px] sm:tracking-[6px] uppercase will-change-transform"
         >
           {pick(heroTitle, copy.title).split('\n').map((line, i) => {
             if (i === 0) {
@@ -358,19 +370,26 @@ const HeroSection: React.FC<HeroSectionProps> = ({ className = '' }) => {
               }
               return (
                 <React.Fragment key={i}>
-                  {staticPart}{' '}
-                  <span className="relative inline-block">
+                  {/* 銀字漸層改掛在各段文字 span 上、不掛在 h1：h1 若是 background-clip:text，
+                      Chrome 會把「正在做 transform/filter 動畫的子元素」的字形畫到錯誤位置
+                      （換字瞬間行首會冒出一個殘影詞，原版就有）。 */}
+                  <span className="fx-hero-silver">{staticPart}</span>{' '}
+                  {/* Hero Highlight：輪播詞底下的金色螢光筆底光（純 CSS，見 styles/fx.css）。
+                      底光是定位元素、排在詞之前；詞本身用自己的金色漸層填字（fx-hero-word），
+                      才不會被 h1 的 background-clip:text 銀字壓在底光下面。 */}
+                  <span className="relative inline-block fx-hero-highlight">
+                    <span aria-hidden="true" className="fx-hero-highlight__bar" />
                     <AnimatePresence mode="wait">
                       <motion.span
-                        key={wordIndex}
+                        key={shownIndex}
                         initial={flipMounted ? { opacity: 0, y: 24, filter: 'blur(4px)' } : false}
                         animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
                         exit={{ opacity: 0, y: -20, filter: 'blur(4px)' }}
                         transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
-                        className="inline-block text-luxe-gold"
+                        className="inline-block text-luxe-gold fx-hero-word"
                       >
                         {/* 後台改短 flipWords 時 wordIndex 可能越界，回退首詞避免 H1 出現空字 */}
-                        {words[wordIndex] ?? words[0]}
+                        {words[shownIndex] ?? words[0]}
                       </motion.span>
                     </AnimatePresence>
                   </span>
@@ -380,7 +399,7 @@ const HeroSection: React.FC<HeroSectionProps> = ({ className = '' }) => {
             return (
               <React.Fragment key={i}>
                 <br />
-                {line}
+                <span className="fx-hero-silver">{line}</span>
               </React.Fragment>
             );
           })}

@@ -19,6 +19,20 @@ import { dataKeys } from "@/ssr/routeData";
 import type { Course } from "@/types";
 
 /**
+ * Direction Aware Hover：記下游標從卡片哪一側進來（寫在 data-dir 上，CSS 依此決定光源位置）。
+ * 直接改 DOM 屬性、不走 React state，hover 不會觸發整個列表重新 render。
+ */
+const markEnterDirection = (e: React.MouseEvent<HTMLElement>) => {
+  const el = e.currentTarget;
+  const r = el.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  const x = (e.clientX - r.left) / r.width - 0.5;
+  const y = (e.clientY - r.top) / r.height - 0.5;
+  el.dataset.dir =
+    Math.abs(x) > Math.abs(y) ? (x > 0 ? "right" : "left") : y > 0 ? "bottom" : "top";
+};
+
+/**
  * Courses - 課程列表頁面
  *
  * @returns {JSX.Element} 課程頁面
@@ -210,7 +224,12 @@ const Courses: React.FC = () => {
                   to={`/courses/${course.course_id}`}
                   className="group block h-full"
                 >
-                  <article className="course-card-item backdrop-blur-sm rounded-2xl overflow-hidden border border-white/10 hover:border-white/30 hover:shadow-xl hover:shadow-white/5 transition-all duration-300 h-full flex flex-col">
+                  <article
+                    onMouseEnter={markEnterDirection}
+                    className="course-card-item fx-dir-card backdrop-blur-sm rounded-2xl overflow-hidden border border-white/10 hover:border-white/30 hover:shadow-xl hover:shadow-white/5 transition-all duration-300 h-full flex flex-col"
+                  >
+                    {/* Direction Aware Hover：從游標進入的那一側亮起金色漸層光（styles/fx.css） */}
+                    <span aria-hidden="true" className="fx-dir-card__glow" />
                     {/* Thumbnail */}
                     {course.course_thumbnail_url ? (
                       <div className="aspect-16/10 overflow-hidden">

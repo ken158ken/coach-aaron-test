@@ -3,6 +3,8 @@
  * @module components/sections/CertificationMarquee
  * @description Aceternity Infinite Moving Cards — 認證標章與學員成果數字無限滾動
  *              CSS animation (no JS scroll), hover 暫停，兩列反向增加層次感
+ *              樣式在 styles/fx.css（.fx-marquee-*）；prefers-reduced-motion 時
+ *              不捲動、隱藏複本，改成置中換行的靜態標章牆
  *              資料來源：DB `marquee_items` 表 — 由 admin CRUD 管理
  */
 
@@ -11,6 +13,7 @@ import { marqueeService, type MarqueeItem } from '@/services/site/marquee.servic
 import { useLanguage } from '@/context/LanguageContext';
 import { getInitialData } from '@/ssr/initialData';
 import { dataKeys } from '@/ssr/routeData';
+import TextGenerate from '@/components/ui/TextGenerate';
 
 /** 單筆預設項目：只留穩定的 id / icon / 排序，label 與 sub 由字典提供 */
 interface MarqueeSeed {
@@ -130,36 +133,23 @@ const CertificationMarquee: React.FC = () => {
         {/* 定稿標題為「Credentials 專業認證」；上方 tagline 已顯示 Credentials，
             此處只放中文以免重複。備選：'專業背書' ／ '證照與資歷' */}
         <h2 className="mt-2 text-xl sm:text-2xl font-light text-white/80">
-          {copy.title}
+          {/* Text Generate：捲進視窗時逐字浮現；SSR／首屏一律是完整純文字 */}
+          <TextGenerate text={copy.title} />
         </h2>
       </div>
 
       {/* Row 1 — 向左滾動（認證標章） */}
-      <div
-        className="relative mb-3 sm:mb-4"
-        style={{
-          maskImage:
-            'linear-gradient(to right, transparent 0%, black 10%, black 90%, transparent 100%)',
-          WebkitMaskImage:
-            'linear-gradient(to right, transparent 0%, black 10%, black 90%, transparent 100%)',
-        }}
-      >
+      <div className="fx-marquee-mask relative mb-3 sm:mb-4">
         <div
-          className="flex gap-3 w-max"
-          style={{ animation: 'marquee-left 30s linear infinite' }}
-          onMouseEnter={(e) =>
-            ((e.currentTarget as HTMLElement).style.animationPlayState =
-              'paused')
-          }
-          onMouseLeave={(e) =>
-            ((e.currentTarget as HTMLElement).style.animationPlayState =
-              'running')
-          }
+          className="fx-marquee-track"
+          style={{ ['--fx-marquee-duration' as string]: '30s' }}
         >
           {certsDuped.map((cert, i) => (
             <div
               key={`${cert.id}-${i}`}
-              className="flex items-center gap-3 px-5 py-3 rounded-full border border-luxe-gold/20 bg-luxe-surface/60 backdrop-blur-sm shrink-0 hover:border-luxe-gold/50 hover:bg-luxe-gold/5 transition-colors duration-300 cursor-default"
+              // 後半是無縫循環用的複本：報讀器略過，減少動態模式直接隱藏
+              aria-hidden={i >= displayCerts.length || undefined}
+              className={`${i >= displayCerts.length ? 'fx-marquee-dup ' : ''}flex items-center gap-3 px-5 py-3 rounded-full border border-luxe-gold/20 bg-luxe-surface/60 backdrop-blur-sm shrink-0 hover:border-luxe-gold/50 hover:bg-luxe-gold/5 transition-colors duration-300 cursor-default`}
             >
               <span className="text-xl">{cert.icon}</span>
               <div>
@@ -174,31 +164,16 @@ const CertificationMarquee: React.FC = () => {
       </div>
 
       {/* Row 2 — 向右滾動（成果數字）*/}
-      <div
-        className="relative"
-        style={{
-          maskImage:
-            'linear-gradient(to right, transparent 0%, black 10%, black 90%, transparent 100%)',
-          WebkitMaskImage:
-            'linear-gradient(to right, transparent 0%, black 10%, black 90%, transparent 100%)',
-        }}
-      >
+      <div className="fx-marquee-mask relative">
         <div
-          className="flex gap-3 w-max"
-          style={{ animation: 'marquee-right 24s linear infinite' }}
-          onMouseEnter={(e) =>
-            ((e.currentTarget as HTMLElement).style.animationPlayState =
-              'paused')
-          }
-          onMouseLeave={(e) =>
-            ((e.currentTarget as HTMLElement).style.animationPlayState =
-              'running')
-          }
+          className="fx-marquee-track fx-marquee-track--reverse"
+          style={{ ['--fx-marquee-duration' as string]: '24s' }}
         >
           {statsDuped.map((stat, i) => (
             <div
               key={`${stat.id}-${i}`}
-              className="flex items-center gap-4 px-6 py-3 rounded-full border border-white/8 bg-white/3 backdrop-blur-sm shrink-0 hover:border-luxe-gold/30 transition-colors duration-300 cursor-default"
+              aria-hidden={i >= displayStats.length || undefined}
+              className={`${i >= displayStats.length ? 'fx-marquee-dup ' : ''}flex items-center gap-4 px-6 py-3 rounded-full border border-white/8 bg-white/3 backdrop-blur-sm shrink-0 hover:border-luxe-gold/30 transition-colors duration-300 cursor-default`}
             >
               <span className="text-2xl font-bold text-luxe-gold tabular-nums">
                 {stat.label}
@@ -208,18 +183,6 @@ const CertificationMarquee: React.FC = () => {
           ))}
         </div>
       </div>
-
-      {/* CSS keyframe animations */}
-      <style>{`
-        @keyframes marquee-left {
-          0%   { transform: translateX(0); }
-          100% { transform: translateX(-50%); }
-        }
-        @keyframes marquee-right {
-          0%   { transform: translateX(-50%); }
-          100% { transform: translateX(0); }
-        }
-      `}</style>
     </section>
   );
 };

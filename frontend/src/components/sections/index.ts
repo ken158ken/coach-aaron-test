@@ -21,3 +21,4 @@ export { default as CareerCarousel } from "./CareerCarousel";
 export { default as GallerySlider } from "./GallerySlider";
 export { default as DirectionAwareGallery } from "./DirectionAwareGallery";
 export { default as CertificationMarquee } from "./CertificationMarquee";
+export { default as BeforeAfterSection } from "./BeforeAfterSection";

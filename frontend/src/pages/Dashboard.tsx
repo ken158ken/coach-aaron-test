@@ -10,6 +10,7 @@ import { useAuth } from "@/context/AuthContext";
 import { useLanguage } from "@/context/LanguageContext";
 import { StatCard, PillButton } from "@/components/ui";
 import SEOHead from "@/components/seo/SEOHead";
+import CourseProgress from "@/components/ui/feedback/CourseProgress";
 
 /**
  * Dashboard - 用戶儀表板頁面
@@ -127,13 +128,12 @@ const Dashboard: React.FC = () => {
                             course.lastAccess,
                           )}
                         </p>
-                        {/* Progress Bar */}
-                        <div className="mt-2 h-1.5 bg-transparent rounded-full overflow-hidden">
-                          <div
-                            className="h-full bg-luxe-gold rounded-full transition-all"
-                            style={{ width: `${course.progress}%` }}
-                          />
-                        </div>
+                        {/* Progress Bar — DaisyUI progress（mount 時從 0 填滿；減少動態時直接到位） */}
+                        <CourseProgress
+                          percent={course.progress}
+                          showPercent={false}
+                          className="mt-2"
+                        />
                       </div>
                       <span className="text-[#c5a059] font-medium">
                         {course.progress}%

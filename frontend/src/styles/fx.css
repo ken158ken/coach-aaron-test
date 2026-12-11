@@ -1,0 +1,264 @@
+/**
+ * 前台動效（aceternity-admin-roadmap.md Phase 2~4）
+ * ============================================================
+ * 原則：
+ *   - 只動 transform / opacity（不觸發 layout），能用 CSS 就不用 JS
+ *   - SSR 輸出即為「最終可見狀態」：任何進場動畫都不能讓首屏文字先變透明
+ *   - prefers-reduced-motion: reduce → 一律改成靜態最終狀態
+ *   - 深色 studio / 淺色 studio-light 兩種主題都要對
+ */
+
+/* ── 2. 認證 Marquee（Infinite Moving Cards）──────────────────── */
+.fx-marquee-mask {
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 10%, #000 90%, transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0%, #000 10%, #000 90%, transparent 100%);
+}
+.fx-marquee-track {
+  display: flex;
+  gap: 0.75rem;
+  width: max-content;
+  animation: fx-marquee-left var(--fx-marquee-duration, 30s) linear infinite;
+}
+.fx-marquee-track--reverse { animation-name: fx-marquee-right; }
+.fx-marquee-track:hover { animation-play-state: paused; }
+@keyframes fx-marquee-left  { from { transform: translateX(0); }    to { transform: translateX(-50%); } }
+@keyframes fx-marquee-right { from { transform: translateX(-50%); } to { transform: translateX(0); } }
+
+@media (prefers-reduced-motion: reduce) {
+  /* 不捲動：拿掉複本，改成置中換行的靜態標章牆 */
+  .fx-marquee-mask { -webkit-mask-image: none; mask-image: none; }
+  .fx-marquee-track {
+    animation: none;
+    width: auto;
+    flex-wrap: wrap;
+    justify-content: center;
+    padding-inline: 1rem;
+  }
+  .fx-marquee-dup { display: none !important; }
+}
+/* 手機 + 減少動態：換行會變成很長一串，改成「一列、手指自己左右滑」 */
+@media (prefers-reduced-motion: reduce) and (max-width: 639px) {
+  .fx-marquee-mask {
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .fx-marquee-mask::-webkit-scrollbar { display: none; }
+  .fx-marquee-track {
+    flex-wrap: nowrap;
+    width: max-content;
+    justify-content: flex-start;
+  }
+}
+
+/* ── 4. Moving Border（聯絡表單外框流動光點）───────────────────── */
+.fx-moving-border {
+  position: relative;
+  border-radius: 0.75rem;
+  isolation: isolate;
+}
+/* 只留 1.5px 的環：content-box 挖空 */
+.fx-moving-border__ring {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  padding: 2px;
+  overflow: hidden;
+  pointer-events: none;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+}
+/* 一個比卡片大的正方形 conic 光，繞中心旋轉 → 光點沿邊框跑（只有 transform 在動） */
+.fx-moving-border__ring::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 200%;
+  aspect-ratio: 1;
+  translate: -50% -50%;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    transparent 220deg,
+    rgba(197, 160, 89, 0.25) 280deg,
+    rgba(240, 208, 138, 0.95) 335deg,
+    #fff6dc 352deg,
+    transparent 360deg
+  );
+  animation: fx-spin 6s linear infinite;
+  will-change: transform;
+}
+@keyframes fx-spin { to { transform: rotate(1turn); } }
+[data-theme="studio-light"] .fx-moving-border__ring::before {
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    transparent 220deg,
+    rgba(138, 42, 38, 0.18) 280deg,
+    rgba(179, 134, 50, 0.95) 335deg,
+    #8a6030 352deg,
+    transparent 360deg
+  );
+}
+@media (prefers-reduced-motion: reduce) {
+  .fx-moving-border__ring::before {
+    animation: none;
+    /* 靜態：整圈淡金邊 */
+    background: rgba(197, 160, 89, 0.35);
+  }
+}
+
+/* ── 6. Direction Aware Hover（課程卡從游標進入方向發光）────────── */
+.fx-dir-card { position: relative; isolation: isolate; }
+/* 光源顏色與強度用變數，淺色主題只換變數 */
+.fx-dir-card {
+  --fx-dir-core: rgba(240, 208, 138, 0.55);
+  --fx-dir-mid: rgba(197, 160, 89, 0.2);
+  --fx-dir-edge: rgba(240, 208, 138, 0.85);
+}
+[data-theme="studio-light"] .fx-dir-card {
+  --fx-dir-core: rgba(197, 160, 89, 0.5);
+  --fx-dir-mid: rgba(197, 160, 89, 0.16);
+  --fx-dir-edge: rgba(179, 134, 50, 0.85);
+}
+.fx-dir-card__glow {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  border-radius: inherit;
+  opacity: 0;
+  transition: opacity 0.35s ease;
+  /* 預設（尚未知道方向）＝上方 */
+  background:
+    linear-gradient(to bottom, var(--fx-dir-edge) 0, transparent 3px),
+    radial-gradient(130% 60% at 50% 0%, var(--fx-dir-core) 0%, var(--fx-dir-mid) 40%, transparent 72%);
+}
+.fx-dir-card[data-dir="bottom"] .fx-dir-card__glow {
+  background:
+    linear-gradient(to top, var(--fx-dir-edge) 0, transparent 3px),
+    radial-gradient(130% 60% at 50% 100%, var(--fx-dir-core) 0%, var(--fx-dir-mid) 40%, transparent 72%);
+}
+.fx-dir-card[data-dir="left"] .fx-dir-card__glow {
+  background:
+    linear-gradient(to right, var(--fx-dir-edge) 0, transparent 3px),
+    radial-gradient(90% 110% at 0% 50%, var(--fx-dir-core) 0%, var(--fx-dir-mid) 40%, transparent 72%);
+}
+.fx-dir-card[data-dir="right"] .fx-dir-card__glow {
+  background:
+    linear-gradient(to left, var(--fx-dir-edge) 0, transparent 3px),
+    radial-gradient(90% 110% at 100% 50%, var(--fx-dir-core) 0%, var(--fx-dir-mid) 40%, transparent 72%);
+}
+@media (hover: hover) {
+  .fx-dir-card:hover .fx-dir-card__glow { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fx-dir-card__glow { transition: none; }
+}
+
+/* ── 7. Hero Highlight（關鍵詞下方流動金色底光）────────────────── */
+/* 繪製順序：bar 與 word 都是定位元素，DOM 上 bar 在前 → 字蓋在底光上。
+   h1 是 silver-heading（background-clip:text + 透明填字），子元素的字形其實是
+   h1 背景在「最底層」畫的，所以 word 必須自己填字，否則底光會壓在字上。 */
+.fx-hero-highlight__bar {
+  position: absolute;
+  /* 標題有 tracking（字距 4~6px）→ 右側少延伸一點，左右才對稱 */
+  left: -0.06em;
+  right: 0.02em;
+  bottom: 0.14em;
+  height: 0.2em;
+  border-radius: 999px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(197, 160, 89, 0) 0%,
+    rgba(197, 160, 89, 0.30) 20%,
+    rgba(240, 208, 138, 0.48) 50%,
+    rgba(197, 160, 89, 0.30) 80%,
+    rgba(197, 160, 89, 0) 100%
+  );
+  background-size: 200% 100%;
+  box-shadow: 0 0 18px 2px rgba(197, 160, 89, 0.18);
+  transform-origin: left center;
+  /* 螢光筆劃過：載入後 0.6s 畫線；之後底光緩慢流動 */
+  animation:
+    fx-highlight-draw 0.9s cubic-bezier(0.16, 1, 0.3, 1) 0.6s both,
+    fx-highlight-flow 5s linear 1.5s infinite;
+}
+.fx-hero-word {
+  position: relative;
+  background: linear-gradient(100deg, #b8914a 0%, #f0d08a 45%, #fff3d0 55%, #c5a059 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+@keyframes fx-highlight-draw { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@keyframes fx-highlight-flow { from { background-position: 0% 0; } to { background-position: -200% 0; } }
+[data-theme="studio-light"] .fx-hero-highlight__bar {
+  background-image: linear-gradient(
+    90deg,
+    rgba(197, 160, 89, 0) 0%,
+    rgba(214, 178, 104, 0.40) 20%,
+    rgba(232, 200, 130, 0.55) 50%,
+    rgba(214, 178, 104, 0.40) 80%,
+    rgba(197, 160, 89, 0) 100%
+  );
+  box-shadow: none;
+}
+[data-theme="studio-light"] .fx-hero-word {
+  background-image: linear-gradient(100deg, #6e4a20 0%, #8a6030 45%, #a87a3c 55%, #7a5326 100%);
+}
+@media (prefers-reduced-motion: reduce) {
+  .fx-hero-highlight__bar { animation: none; transform: none; }
+}
+
+/* ── 11. Text Generate（逐字浮現；只在 client 端、進入視窗後才拆字）── */
+.fx-tg-char {
+  display: inline-block;
+  white-space: pre;
+  animation: fx-tg-in 0.5s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+@keyframes fx-tg-in {
+  from { opacity: 0; transform: translateY(0.35em); filter: blur(6px); }
+  to   { opacity: 1; transform: none; filter: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fx-tg-char { animation: none; }
+}
+
+/* ── 10. Progress（課程完成度）────────────────────────────────── */
+.fx-progress { color: var(--color-gold); }
+[data-theme="studio-light"] .fx-progress { color: var(--color-gold-dim); }
+
+/* ── 8. Rating（DaisyUI rating 的金色星）─────────────────────── */
+.fx-rating > * { background-color: var(--color-gold); }
+[data-theme="studio-light"] .fx-rating > * { background-color: var(--color-gold-dim); }
+.fx-rating > .rating-hidden { background-color: transparent; }
+
+/* ── 1. Flip Words：Hero 標題銀字（取代 h1 上的 .silver-heading）──────
+   視覺與 .silver-heading 相同，只是把「漸層填字」從 h1 移到各段文字 span，
+   陰影留在 h1。原因見 HeroSection.tsx（換字時行首殘影）。 */
+.fx-hero-title { filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.8)); }
+.fx-hero-silver {
+  background: linear-gradient(90deg, #b0b0b0 0%, #fdfdfd 25%, #ffffff 50%, #fdfdfd 75%, #b0b0b0 100%);
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  animation: textSweep 5s linear infinite;
+}
+[data-theme="studio-light"] .fx-hero-title { filter: none; }
+[data-theme="studio-light"] .fx-hero-silver {
+  background: none;
+  -webkit-text-fill-color: rgba(14, 11, 8, 0.88);
+  color: rgba(14, 11, 8, 0.88);
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fx-hero-silver { animation: none; }
+}
