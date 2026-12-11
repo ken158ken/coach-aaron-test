@@ -38,7 +38,7 @@ function toCoursePayload(data: Record<string, unknown>): Record<string, unknown>
  * @param data 原始課程資料
  * @returns 正規化後的課程資料
  */
-const normalizeCourse = (data: Partial<Course>): Course => {
+export const normalizeCourse = (data: Partial<Course>): Course => {
   return {
     ...data,
     // 保留原始欄位，同時添加前端別名

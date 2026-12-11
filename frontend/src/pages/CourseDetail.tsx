@@ -15,6 +15,7 @@ import {
 } from "@/hooks";
 import { useLanguage } from "@/context/LanguageContext";
 import { courseService } from "@/services";
+import { normalizeCourse } from "@/services/content/course.service";
 import { sanitizeHtml } from "@/utils/sanitizeHtml";
 import { Loading } from "@/components/ui";
 import StarRating from "@/components/ui/feedback/StarRating";
@@ -33,7 +34,11 @@ const CourseDetail: React.FC = () => {
   const { t, language } = useLanguage();
   const { loc, pickList } = useLocalize();
   // ── SSR 預抓資料（key 帶 :id，client-side 換課程時不會誤用） ──
-  const ssrCourse = id ? getInitialData<Course>(dataKeys.course(id)) : undefined;
+  // ⚠️ SSR 預抓的是 API 原始列（course_description / course_content…），頁面讀的是
+  //    courseService 正規化後的別名（description / content / level…）。原本沒正規化 →
+  //    伺服器端 HTML 缺「課程簡介」「課程介紹」整段本文（爬蟲只看到標題），hydrate 重抓後才補上。
+  const ssrRaw = id ? getInitialData<Course>(dataKeys.course(id)) : undefined;
+  const ssrCourse = ssrRaw ? normalizeCourse(ssrRaw) : undefined;
 
   const [course, setCourse] = useState<Course | null>(ssrCourse ?? null);
   const [reviews, setReviews] = useState<CourseReview[]>([]);
