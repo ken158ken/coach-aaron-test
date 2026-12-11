@@ -237,6 +237,10 @@ const Courses: React.FC = () => {
                         <img
                           src={course.course_thumbnail_url}
                           srcSet={mediaSrcSet(course.course_thumbnail_url)}
+                          /* 第一張卡圖是行動版 LCP:提高優先權;第三張起畫面外 → lazy */
+                          {...(index === 0 ? { fetchpriority: "high" } : {})}
+                          loading={index < 2 ? "eager" : "lazy"}
+                          decoding="async"
                           sizes="(min-width: 1024px) 33vw, (min-width: 640px) 50vw, 100vw"
                           alt={loc(course as unknown as Record<string, unknown>, "course_title")}
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
@@ -281,11 +285,11 @@ const Courses: React.FC = () => {
                       {/* Meta */}
                       <div className="flex items-center justify-between text-xs sm:text-sm text-white/40 mt-auto gap-2">
                         <div className="flex items-center gap-2 sm:gap-4">
-                          {course.lessons_count && (
+                          {course.lessons_count ? (
                             <span className="whitespace-nowrap">
                               📖 {course.lessons_count} {t.course.lessons}
                             </span>
-                          )}
+                          ) : null}
                           {course.rating_count !== undefined && course.rating_count > 0 && (
                             <span className="whitespace-nowrap">
                               ⭐ {(course.rating_average ?? 0).toFixed(1)} ({course.rating_count})

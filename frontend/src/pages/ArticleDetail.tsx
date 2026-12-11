@@ -23,6 +23,7 @@ import { getInitialData } from "@/ssr/initialData";
 import { dataKeys } from "@/ssr/routeData";
 import type { Article, ArticleComment, ArticleRating, Course } from "@/types";
 import { mediaSrcSet } from "@/lib/imageUrl";
+import BannerImage from "@/components/ui/BannerImage";
 
 const ArticleDetail: React.FC = () => {
   const { slug } = useParams<{ slug: string }>();
@@ -399,15 +400,9 @@ const ArticleDetail: React.FC = () => {
         }}
       >
         {/* Background — 有圖用圖，沒圖用 banner-fallback 動態背景 */}
-        <div
-          className={`absolute inset-0 -z-10${!(article.article_banner_url || article.article_thumbnail_url) ? " banner-fallback" : ""}`}
-          style={
-            (article.article_banner_url || article.article_thumbnail_url)
-              ? {
-                  background: `linear-gradient(to bottom, rgba(10,10,10,0.25), rgba(10,10,10,0.90)), url(${article.article_banner_url || article.article_thumbnail_url}) center/cover no-repeat`,
-                }
-              : undefined
-          }
+        <BannerImage
+          url={article.article_banner_url || article.article_thumbnail_url}
+          overlay="linear-gradient(to bottom, rgba(10,10,10,0.25), rgba(10,10,10,0.90))"
         />
 
         {/* Banner Content */}

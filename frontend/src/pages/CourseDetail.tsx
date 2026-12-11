@@ -25,6 +25,7 @@ import { RelatedArticles } from "@/components/articles/RelatedArticles";
 import { getInitialData } from "@/ssr/initialData";
 import { dataKeys } from "@/ssr/routeData";
 import type { Course, CourseReview } from "@/types";
+import BannerImage from "@/components/ui/BannerImage";
 
 const CourseDetail: React.FC = () => {
   const { id } = useParams<{ id: string }>();
@@ -241,15 +242,9 @@ const CourseDetail: React.FC = () => {
         }}
       >
         {/* Background — 有圖用圖，沒圖用 banner-fallback 動態背景 */}
-        <div
-          className={`absolute inset-0 -z-10${!(course.course_banner_url || course.thumbnail) ? " banner-fallback" : ""}`}
-          style={
-            (course.course_banner_url || course.thumbnail)
-              ? {
-                  background: `linear-gradient(to bottom, rgba(10,10,10,0.3), rgba(10,10,10,0.88)), url(${course.course_banner_url || course.thumbnail}) center/cover no-repeat`,
-                }
-              : undefined
-          }
+        <BannerImage
+          url={course.course_banner_url || course.thumbnail}
+          overlay="linear-gradient(to bottom, rgba(10,10,10,0.3), rgba(10,10,10,0.88))"
         />
 
         {/* Banner Content */}
@@ -281,7 +276,7 @@ const CourseDetail: React.FC = () => {
 
             {/* Meta */}
             <div className="flex flex-wrap gap-4 sm:gap-6 text-white/60 text-sm sm:text-base">
-              {course.lessonsCount && <span>📖 {course.lessonsCount} {t.course.lessons}</span>}
+              {course.lessonsCount ? <span>📖 {course.lessonsCount} {t.course.lessons}</span> : null}
               {course.duration && <span>⏱️ {course.duration}</span>}
               {course.ratingAverage !== undefined && course.ratingCount! > 0 && (
                 <span>⭐ {course.ratingAverage.toFixed(1)} ({course.ratingCount} {t.course.reviews})</span>

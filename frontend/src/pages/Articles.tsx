@@ -232,6 +232,10 @@ const Articles: React.FC = () => {
                         <img
                           src={article.article_thumbnail_url}
                           srcSet={mediaSrcSet(article.article_thumbnail_url)}
+                          /* 第一張卡圖是行動版 LCP:提高優先權;第三張起畫面外 → lazy */
+                          {...(index === 0 ? { fetchpriority: "high" } : {})}
+                          loading={index < 2 ? "eager" : "lazy"}
+                          decoding="async"
                           sizes="(min-width: 1024px) 33vw, (min-width: 640px) 50vw, 100vw"
                           alt={loc(article as unknown as Record<string, unknown>, "article_title")}
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
