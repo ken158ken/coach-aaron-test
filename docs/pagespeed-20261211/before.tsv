@@ -1,0 +1,13 @@
+page	perf(med)	runs	FCP	LCP	TBT	CLS	SI	KB	SEO	BP	A11y
+desktop_articles	91	[91, 91, 92]	0.3s	1.9s	0ms	0.000	0.4s	2234	100	96	95
+desktop_articles_sales-01	92	[92, 92, 92]	0.3s	1.8s	0ms	0.000	0.5s	1706	100	96	94
+desktop_courses	92	[91, 92, 92]	0.5s	1.8s	53ms	0.000	0.7s	2089	100	96	95
+desktop_courses_4	72	[71, 72, 73]	0.3s	1.9s	5ms	0.435	0.6s	1709	100	96	95
+desktop_home	92	[92, 92, 93]	0.4s	1.8s	20ms	0.001	1.0s	1949	100	96	100
+desktop_login	92	[92, 92, 92]	0.7s	1.8s	0ms	0.000	0.9s	1565	66	96	92
+mobile_articles	67	[65, 67, 68]	1.5s	11.0s	336ms	0.001	1.5s	2190	100	96	95
+mobile_articles_sales-01	73	[65, 73, 73]	1.4s	10.4s	157ms	0.000	2.0s	1706	100	96	94
+mobile_courses	49	[49, 49, 63]	1.5s	10.0s	1337ms	0.000	3.4s	2133	100	96	95
+mobile_courses_4	42	[37, 42, 63]	1.5s	10.4s	351ms	0.902	2.4s	1709	100	96	95
+mobile_home	52	[51, 52, 58]	1.7s	10.1s	823ms	0.008	4.5s	2004	100	96	100
+mobile_login	66	[65, 66, 66]	3.6s	10.4s	121ms	0.000	3.6s	1565	66	93	91
