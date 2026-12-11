@@ -8,6 +8,8 @@ import React, { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import { motion } from "framer-motion";
 import { landingService } from "../services/site/landing.service";
+import { getInitialData } from "@/ssr/initialData";
+import { dataKeys } from "@/ssr/routeData";
 import { SEOHead } from "@/components/seo";
 import { useLanguage } from "@/context/LanguageContext";
 
@@ -23,8 +25,12 @@ interface PublishedPage {
 
 const PublishedPages: React.FC = () => {
   const { t } = useLanguage();
-  const [pages, setPages] = useState<PublishedPage[]>([]);
-  const [loading, setLoading] = useState(true);
+  // SSR 預抓（ssr/routeData.ts 的 /pages）：伺服器端就輸出各活動頁連結，
+  // 爬蟲才找得到 /page/*（原本 SSR 只有骨架，這些頁在站內零連結）
+  const ssrList = getInitialData<{ data?: PublishedPage[] }>(dataKeys.landingPublished());
+  const ssrPages = Array.isArray(ssrList?.data) ? ssrList.data : null;
+  const [pages, setPages] = useState<PublishedPage[]>(ssrPages ?? []);
+  const [loading, setLoading] = useState(!ssrPages);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -35,7 +41,8 @@ const PublishedPages: React.FC = () => {
         if (!cancelled) setPages(res.data);
       })
       .catch(() => {
-        if (!cancelled) setError("無法載入頁面列表");
+        // 已有 SSR 清單時，重抓失敗就保留原清單（不要換成錯誤訊息）
+        if (!cancelled && !ssrPages) setError("無法載入頁面列表");
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -45,7 +52,8 @@ const PublishedPages: React.FC = () => {
 
   const formatDate = (iso: string | null) => {
     if (!iso) return "—";
-    return new Date(iso).toLocaleDateString("zh-TW");
+    // 固定台北時區：SSR（容器 UTC）與瀏覽器輸出一致，避免 hydration mismatch
+    return new Date(iso).toLocaleDateString("zh-TW", { timeZone: "Asia/Taipei" });
   };
 
   return (

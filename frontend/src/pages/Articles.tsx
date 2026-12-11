@@ -16,6 +16,7 @@ import { useLocalize } from "@/hooks/useLocalize";
 import { getInitialData } from "@/ssr/initialData";
 import { dataKeys } from "@/ssr/routeData";
 import type { Article, ArticlesResponse } from "@/types";
+import { mediaSrcSet } from "@/lib/imageUrl";
 
 /** 分類篩選選項：中文原值當 key，_en 供顯示時本地化 */
 interface CategoryOption {
@@ -62,6 +63,13 @@ const Articles: React.FC = () => {
   const [categories, setCategories] = useState<CategoryOption[]>(() =>
     extractCategories(ssrArticles),
   );
+  /** 主題頁連結：字典的正式分類在前，其餘（清單裡出現、字典沒有的）接在後面 */
+  const topicSlugs = [
+    ...new Set([
+      ...Object.keys(t.categoryLabels || {}),
+      ...categories.map((c) => c.article_category),
+    ]),
+  ];
   const articlesRef = useScrollReveal();
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
 
@@ -164,16 +172,19 @@ const Articles: React.FC = () => {
           {/* 主題頁連結列 —— 篩選 chips 是純前端 state（不會換 URL、爬蟲看不到），
               所以另外給每個分類一條真正的連結到 /articles/topic/:category，
               讓主題叢集可被索引。刻意不動上面 chips 的既有篩選行為。 */}
-          {categories.length > 0 && (
+          {/* 2026-12-11：連結清單 = 字典裡的正式分類（sales / mindset / retention）∪ 目前清單出現的分類。
+              原本只取「第一頁 9 篇」出現過的分類，第一頁剛好沒有續約經營文章時
+              /articles/topic/retention 在列表頁就沒有連結（Search Console：已找到－尚未建立索引）。 */}
+          {topicSlugs.length > 0 && (
             <div className="mb-6 sm:mb-8 flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 text-xs sm:text-sm">
               <span className="text-muted">{t.articleTopic.allTopics}</span>
-              {categories.map((cat) => (
+              {topicSlugs.map((slug) => (
                 <Link
-                  key={cat.article_category}
-                  to={`/articles/topic/${encodeURIComponent(cat.article_category)}`}
+                  key={slug}
+                  to={`/articles/topic/${encodeURIComponent(slug)}`}
                   className="text-gold/80 hover:text-gold underline decoration-gold/30 underline-offset-4 transition-colors"
                 >
-                  {catLabel(cat.article_category)}
+                  {catLabel(slug)}
                 </Link>
               ))}
             </div>
@@ -220,6 +231,8 @@ const Articles: React.FC = () => {
                       <div className="aspect-16/10 overflow-hidden">
                         <img
                           src={article.article_thumbnail_url}
+                          srcSet={mediaSrcSet(article.article_thumbnail_url)}
+                          sizes="(min-width: 1024px) 33vw, (min-width: 640px) 50vw, 100vw"
                           alt={loc(article as unknown as Record<string, unknown>, "article_title")}
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                         />

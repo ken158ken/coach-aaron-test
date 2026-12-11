@@ -28,9 +28,33 @@ export interface PrefetchSpec {
   primary?: boolean;
   /** 單筆逾時（毫秒）；未設定時用 prefetch options 的全域 timeoutMs */
   timeoutMs?: number;
+  /**
+   * 預抓回來後從「清單項目」刪掉的欄位（只影響 SSR 與 `__INITIAL_DATA__`；
+   * 客戶端 mount 後補抓的仍是完整資料）。用來把列表頁用不到的長欄位
+   * （例如每門課的完整課程內文中英兩份）擋在 HTML 外面。
+   * 伺服器端 render 讀的是同一份刪過的資料 → 不會 hydration mismatch。
+   */
+  omitFields?: readonly string[];
 }
 
 // ── key builders（頁面元件與 SSR 共用） ──────────────────────
+
+/**
+ * 課程清單（首頁 ServicesSection、/courses）用不到的長欄位：
+ * 這兩處只讀標題 / 描述 / 分類 / 等級 / 價格 / 評分 / 縮圖；內文、FAQ、重點、摘要
+ * 只在 /courses/:id 用（那頁有自己的 `course:<id>` 預抓）。
+ * 刪掉後首頁 `__INITIAL_DATA__` 由約 50 KB 降到約 15 KB。
+ */
+export const COURSE_LIST_OMIT = [
+  "course_content",
+  "course_content_en",
+  "faq",
+  "faq_en",
+  "key_points",
+  "key_points_en",
+  "answer_summary",
+  "answer_summary_en",
+] as const;
 
 export const dataKeys = {
   article: (slug: string) => `article:${slug}`,
@@ -49,6 +73,8 @@ export const dataKeys = {
   lesson: (id: string | number) => `lesson:${id}`,
   lessonsList: () => "lessons:list",
   landing: (slug: string) => `landing:${slug}`,
+  /** /pages：已發布活動頁清單（SSR 輸出連結，否則 /page/* 在 HTML 裡沒有任何內部連結） */
+  landingPublished: () => "landing:published",
   /** 首頁：site_content 全站文案 key-value map */
   siteContent: () => "content:site",
   /** 首頁：學員見證 slides */
@@ -128,7 +154,7 @@ export function getPrefetchSpecs(url: string): PrefetchSpec[] {
   if (segments.length === 0) {
     const OPTIONAL_TIMEOUT_MS = 3000;
     return [
-      { key: dataKeys.coursesList(), path: "/api/courses" },
+      { key: dataKeys.coursesList(), path: "/api/courses", omitFields: COURSE_LIST_OMIT },
       {
         key: dataKeys.siteContent(),
         path: "/api/content",
@@ -209,7 +235,7 @@ export function getPrefetchSpecs(url: string): PrefetchSpec[] {
 
   // /courses
   if (segments.length === 1 && segments[0] === "courses") {
-    return [{ key: dataKeys.coursesList(), path: "/api/courses" }];
+    return [{ key: dataKeys.coursesList(), path: "/api/courses", omitFields: COURSE_LIST_OMIT }];
   }
 
   // /courses/:id
@@ -241,6 +267,11 @@ export function getPrefetchSpecs(url: string): PrefetchSpec[] {
         primary: true,
       },
     ];
+  }
+
+  // /pages（已發布活動頁清單）
+  if (segments.length === 1 && segments[0] === "pages") {
+    return [{ key: dataKeys.landingPublished(), path: "/api/landing/projects/published" }];
   }
 
   // /page/:slug（Landing Page）

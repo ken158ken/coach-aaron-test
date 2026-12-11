@@ -115,3 +115,24 @@ export function validateImageFile(file: File): string | null {
   }
   return null;
 }
+
+/** 後端 /media 的 `?w=` 白名單寬度(backend/storage/mediaHttp.ts RESIZE_WIDTHS,兩邊必須一致) */
+export const MEDIA_RESIZE_WIDTHS = [320, 480, 640, 960, 1280] as const;
+
+/**
+ * 本站 /media 圖片的 srcset(後端依 `?w=` 即時縮成 WebP、程序內快取、CF 邊緣快取)。
+ * 不是本站 /media 的圖(Cloudinary、外站、站內靜態檔)或非點陣格式 → undefined(照舊只用 src)。
+ * 原圖比某個寬度窄時,後端直接回原檔,所以 srcset 列滿全部寬度也安全。
+ *
+ * @example <img src={url} srcSet={mediaSrcSet(url)} sizes="(min-width: 1024px) 33vw, 100vw" />
+ */
+export function mediaSrcSet(url: string | null | undefined): string | undefined {
+  if (typeof url !== "string") return undefined;
+  const u = url.trim();
+  const isOwn = MEDIA_PUBLIC_PATTERN.test(u) || /^\/media\//.test(u);
+  if (!isOwn) return undefined;
+  const pathPart = u.split(/[?#]/)[0];
+  if (!/\.(webp|jpe?g|png)$/i.test(pathPart)) return undefined;
+  const sep = u.includes("?") ? "&" : "?";
+  return MEDIA_RESIZE_WIDTHS.map((w) => `${u}${sep}w=${w} ${w}w`).join(", ");
+}
